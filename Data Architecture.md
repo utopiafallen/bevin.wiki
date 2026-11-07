@@ -1,0 +1,509 @@
+# Alcyona — Data Architecture
+
+**Reference for the data layer.** This is the authoritative statement of what
+entities exist, their fields, their relationships, and the data-level
+invariants. It is the consistent reference for implementing the runtime (server,
+request builder, agent loop, scheduler, retrieval) — those mechanics live in the
+code, not here. The unstructured design log holds the decision history and
+rationale; this page is the distilled, structured result.
+
+---
+
+## 1. Goals & principles
+
+Alcyona is a general-purpose personal assistant agent: a single Go binary
+providing a web UI and an agent harness over **external** OpenAI-compatible
+models. Each user's accumulated/learned state is local to that user. The data
+architecture is built around:
+
+- **Single binary, no runtime dependency.** The agent binary embeds no inference
+  engine and no database server. It needs only its config + data dir, plus local
+  sidecars pulled at setup (§13).
+- **SQLite for learned state.** All accumulated / learned per-user state lives in
+  SQLite (pure-Go driver, no cgo).
+- **Config files for deliberate settings.** Things the admin / user deliberately
+  own live in TOML config files — never environment variables (one discoverable
+  file per tier).
+- **Physical folders for workspace content.** Workspace files are real files on
+  disk; only their metadata lives in the DB, and their embeddings in Qdrant.
+- **Per-user isolation.** One SQLite file per user, so user A's learned data
+  physically cannot appear in user B's prompts.
+- **Supersession over deletion.** Derived state (memories, profile) is
+  superseded, not deleted — history / audit survive and rollback is possible.
+
+---
+
+## 2. Storage model — what goes where
+
+| Store | Holds | Format | Scope |
+|---|---|---|---|
+| `server.toml` | Tier-1 server settings (admin) | TOML | server |
+| `users/<handle>/agent.toml` | Tier-2 agent preferences | TOML | per-user |
+| Model profiles (C3) | Tier-3 harness tuning | Go code | per-model |
+| Server store (`server.db`) | User registry (S1) | SQLite | server |
+| `users/<handle>/alcyona.db` | All learned per-user state (P1–P13) | SQLite (+ FTS5) | per-user |
+| `users/<handle>/workspaces/<ws>/` | Workspace files (physical) | on-disk | per-user |
+| Qdrant (sidecar) | Workspace-content embeddings (P13) | vector DB | per-user (collection) |
+
+The split, in one line each:
+
+- **SQLite** = accumulated / learned state — conversations, messages, memories,
+  skills, tasks, workspace metadata. Single file, transactional, inspectable.
+- **TOML** = deliberate settings the admin / user owns. No env-var
+  configuration.
+- **On-disk folders** = workspace content (the actual files). The DB holds
+  metadata (P12); Qdrant holds embeddings (P13).
+- **Qdrant** = the large chunked / multimodal workspace-content corpus.
+  (Memories / profile / the workspace-index are small → brute-force in Go, no
+  vector DB.)
+
+---
+
+## 3. Per-user data layout
+
+```
+<data dir>/
+  server.toml                    # tier 1 (admin)
+  server.db                      # server-level store: user registry (S1)
+  users/
+    <handle>/
+      alcyona.db                 # per-user learned state (P1–P13) + FTS5
+      agent.toml                 # tier 2 (per-user preferences)
+      workspaces/
+        <workspace>/
+          <files & subfolders>   # physical workspace content (P12)
+          .skills/               # workspace-scoped skills (auto-created)
+          .dni/                  # do-not-ingest (auto-created)
+```
+
+Local sidecars pulled at setup (§13): Qdrant, llama.cpp (`llama-server`, runs
+the embedder), and `ffmpeg` (media decode).
+
+---
+
+## 4. Settings (three tiers)
+
+**Tier 1 — Server settings** (`server.toml`, admin-only):
+- Data dir, auth, logging.
+- Model endpoints: the main-text-model set, the aux vision/audio/video models,
+  and the embedder (the local `llama-server`).
+- Sidecar endpoints: Qdrant host:port, `llama-server` host:port, `ffmpeg` path.
+- `max_workspace_size` (global cap on how large a workspace may be).
+- `max_parallel_tasks` (total execution slots — **no default; required at
+  setup**).
+
+**Tier 2 — Agent settings** (`users/<handle>/agent.toml`, per-user):
+- User-facing *preferences* only: tone / verbosity, enabled tools,
+  memory / privacy policy, conversation defaults, user-profile basics (name,
+  timezone, language), and the user's default main model.
+- Kept deliberately minimal — alcyona abstracts away LLM / agent complexity.
+
+**Tier 3 — Model / harness tuning** (Go code, internal):
+- Prompt framing, tool-calling protocol, context-window management, output
+  parsing / repair, sampling defaults.
+- Encapsulated in a `ModelProfile` selected by the active main-model name.
+- The user never touches these.
+
+The boundary that matters: the user picks *preferences* and a *model*; they never
+touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
+
+---
+
+## 5. Entity reference
+
+**Config (not relational state):**
+- **C1 — `server.toml`** (admin): see Tier 1, §4.
+- **C2 — `agent.toml`** (per-user): see Tier 2, §4.
+- **C3 — Model profile** (Go code): per-main-model harness behavior (tier 3).
+
+**Server-level store:**
+- **S1 — User account:** handle, display_name, created, status.
+  *1:1 → a per-user store; 1:N → that user's data.*
+
+**Per-user store** (`alcyona.db`, one file per user):
+
+- **P1 — User profile.** C2 basics + P5 learned facts. A *view*, not a single
+  entity.
+- **P2 — Conversation.** title, created, last_activity, active/idle state,
+  `frozen_system_prompt` (text), prompt_input_versions (staleness check),
+  owner_task_id (0..1; null = a general conversation).
+  *1:N → P3 (ordered by seq); 0..1 ← P6 (the task that owns it).*
+- **P3 — Message.** role (`user` / `assistant` / `tool` / `summary`), content,
+  seq, time. **The atomic unit of truth; full history is retained** (raw turns +
+  compaction summaries as `role="summary"`).
+  *N:1 → P2; 1:N → P7; N:M → P5 (provenance).*
+- **P5 — Memory.** facet, statement (canonical free text; indexed + embedded),
+  subject (optional normalized entity), confidence, provenance, timestamps,
+  status (active / superseded), embedding.
+  *N:1 → user; N:M → P3 (provenance link table); 1:0..1 superseded /
+  superseded-by.*
+- **P6 — Task.** title, description, state (`todo` / `in-progress` / `done` /
+  `blocked`), created, updated, conversation_id.
+  *1:1 → P2 (its owned conversation); N:1 → user.*
+- **P7 — Tool call.** tool, args, result, time, success.
+  *N:1 → P3 (the assistant message that issued it).*
+- **P8 — Auth session.** (Later, with auth.)
+- **P9 — Audit event.** Per-user; plus a thin server-level admin log.
+  *N:1 → user.*
+- **P10 — Skill.** name, description (one line), content (durable grouped
+  knowledge + repeatable workflow), referenced memory IDs.
+  *N:1 → user (global scope) or a workspace; 1:N → P5 (references by ID).*
+  See §8.
+- **P11 — Workspace.** title, description, agent_notes (hidden, agent-written,
+  ≤1000 chars — "when to use this workspace"), created, size, status,
+  folder_path.
+  *N:1 → user; 1:N → P12; 1:N → P13.* See §9.
+- **P12 — Workspace file.** name, relative_path (subfolder within the
+  workspace), mime, size, hash, added_time, source (user / agent), kind (text
+  doc / binary asset).
+  *N:1 → P11; 1:N → P13.*
+- **P13 — Workspace chunk / asset.** kind (text span / image / audio segment /
+  video chunk), offset/range (text) or the segment (media), embedding (512-dim
+  MRL). *N:1 → P12; stored in Qdrant.*
+
+**Numbering notes:** P4 (a separate summary entity) is folded into P3 as
+`role="summary"`. P8 lands later with auth. P10 has two scopes (user-global +
+workspace) — see §8.
+
+---
+
+## 6. Relationships & cardinality (summary)
+
+- user (S1) **1:1** → per-user store (`alcyona.db`).
+- user **1:N** → conversations (P2), memories (P5), global skills (P10),
+  workspaces (P11), tasks (P6).
+- conversation (P2) **1:N** → messages (P3, ordered by `seq`).
+- message (P3) **1:N** → tool calls (P7); **N:M** → memories (P5) via a
+  provenance link table.
+- memory (P5) **1:0..1** → a superseded memory / a superseded-by memory.
+- task (P6) **1:1** → its owned conversation (P2). Other conversations may
+  *reference* a task by id (no required FK).
+- workspace (P11) **1:N** → files (P12) **1:N** → chunks (P13).
+- skill (P10) **1:N** → memories (P5), by ID reference.
+- profile (P1) = view over C2 (basics) + P5 (learned facts).
+- **No task ↔ workspace link** — tasks span multiple workspaces; workspace
+  context is a conversation-level concern.
+
+---
+
+## 7. Data invariants & key rules
+
+- **Messages are the atomic source of truth.** Everything derived (memories,
+  profile) points back via provenance. Full history (raw turns + compaction
+  summaries) is retained.
+- **The system prompt is frozen at conversation start** and stored on the
+  conversation (`frozen_system_prompt`). Staleness (inputs changed since the
+  freeze) is a derived state, surfaced in the UI; the frozen prompt is always
+  inspectable.
+- **Request builder** assembles each model call as: frozen system prompt +
+  latest context summary + raw turns since that summary. Compaction summaries
+  are chained (each new one folds in the previous); the builder uses the latest.
+- **Memory stays bounded.** Retrieval injects only a top-K set (K is a tier-3
+  param); the store is kept bounded by consolidation-on-write (merge / supersede)
+  plus a periodic curation pass. Facets are the handle for both retrieval and
+  caps.
+- **Supersession, not deletion.** Memories and profile updates are superseded,
+  not deleted — history / audit survive.
+- **In-flight work is not crash-recovered.** Slot assignments and running state
+  are in-memory; on restart, in-progress tasks resume from their durable
+  conversation history.
+- **Concurrency.** N parallel task loops + the user's foreground session write to
+  the same per-user SQLite → **WAL mode + short transactions**.
+
+---
+
+## 8. Skills
+
+A **skill** is a durable artifact grouping related knowledge + a repeatable
+workflow — a "how to do X for this user" playbook. It is a different kind of
+thing from a memory (a single fact).
+
+- **Format:** name, description (one line), content, referenced memory IDs. A
+  skill references memories **by ID** (not inlined) — keeping it compact and
+  letting the model recall a referenced memory only if it judges it relevant. A
+  skill is thus a higher organization layer / index over several memories.
+- **Two scopes:**
+  - **User-global** (P10, in `alcyona.db`): always injected into the main system
+    prompt; kept **minimal** (truly cross-workspace playbooks).
+  - **Workspace** (files in a workspace's `.skills/`): injected when that
+    workspace is loaded; workspace-specific playbooks. Same format both places.
+- **Progressive disclosure:** (1) a cheap index (name + one-line description) is
+  available to the model; (2) the model loads the full skill by ID when a task
+  matches; (3) the skill lists its referenced memory IDs, loaded on demand via
+  recall.
+- **Reflection preference:** when the agent discovers a new skill during idle
+  reflection, it **prefers** saving it to a relevant *workspace* over
+  user-global, keeping the global set minimal.
+- Possible later: built-in / server-level skills (general workflows, no
+  user-memory refs), shipped with the binary.
+
+---
+
+## 9. Workspaces
+
+A **workspace** is a per-user knowledge base / body of work: a **physical folder
+on disk** (`users/<handle>/workspaces/<ws>/`) holding the user's + agent's files,
+with metadata in the DB and embeddings in Qdrant. The agent natively supports
+them.
+
+**Structure (P11):**
+- `title`, `description` (user-facing), and `agent_notes` — a hidden,
+  agent-written field (≤1000 chars) telling the agent *when to use* this
+  workspace (a routing signal). The agent writes it at creation and refreshes it
+  during ingestion as it learns what's inside.
+- Subfolders organize the assets (they mirror the on-disk tree; P12 holds the
+  relative path).
+- **`.skills/`** — workspace-scoped skills (auto-created at workspace creation).
+- **`.dni/`** — do-not-ingest zone (auto-created at workspace creation).
+- **Global max workspace size** — admin (tier 1).
+
+**Supported file types (initial set):**
+- **Text docs:** `txt`, `md`, `pdf` → extract text → chunk → embed (text path) +
+  FTS5. (PDF in v1 = extract text and treat as a text doc.)
+- **Binary assets:** `jpg`, `png` (image); `mp3`, `flac` (audio); `mp4`, `mov`,
+  `mkv` (video) → embedded directly (multimodal) for retrieval, and fed to the
+  aux perception models for comprehension.
+
+**Media segmentation** (the *same* segments serve retrieval + aux perception):
+- **Image:** whole = one vector.
+- **Audio:** segmented by duration (TBD); the same segments are used for
+  embedding and perception.
+- **Video:** chunk along keyframe boundaries into ~75 MB pieces (margin under
+  llama.cpp's 100 MB input-request limit); each chunk is fed *whole* (frames +
+  audio track, not pre-sampled); the model encoders downscale / downsample as
+  needed.
+- Decoding / splitting media uses **ffmpeg** (sidecar).
+
+**Placement & ingestion:**
+- **Both the user and the agent choose where files go** — the agent edits the
+  filesystem directly; the user places files through the web UI. `.skills/` and
+  `.dni/` are created automatically when a workspace is created.
+- **Ingest** = supported-type files NOT under `.dni` (async: chunk + embed →
+  Qdrant; media ingest is an async batch job). User files are implicitly
+  important (placed in the main tree → ingested); `.dni` is the opt-out for
+  content you don't want indexed (e.g. a cloned repo).
+- **Retraction:** moving a file/dir into `.dni` cancels any active ingestion and
+  removes its DB entries (P12 metadata, P13 chunks, Qdrant vectors) — de-
+  indexing.
+- The P12 `source` field records provenance (user vs. agent); the workspace layer
+  tracks + ingests what changed.
+
+**Workspace search (routing):** each workspace's title + description +
+agent_notes are embedded (one vector per workspace — a small brute-force set in
+Go, like memories). The agent **searches** for relevant workspaces on demand (a
+tool, like recall), which keeps the default system prompt **trim** so
+conversation startup is fast. Workspaces are NOT always injected into the prompt.
+
+**Loading a workspace** into a conversation = (1) inject its `.skills/` index,
+(2) set the CWD for terminal / file ops to the workspace folder, (3) inject
+description + agent_notes as system message(s), (4) make its content searchable
+(recall over P13). The always-present context is just the minimal profile + the
+user-global skill index. Within a conversation the user can query **any**
+workspace (search is conversation-wide, not limited to a loaded one).
+
+**OCR (later, not v1):** an OCR model via a llama.cpp CPU server to extract
+figures + bounding boxes for image areas (scanned / image PDFs, figures in text
+docs) → feed those into multimodal perception + embedding.
+
+---
+
+## 10. Tasks
+
+A **task** is a user-level work item, above workspaces, tracked on a kanban board
+(4 states: `todo` / `in-progress` / `done` / `blocked`). Each task **owns
+exactly one conversation** (its execution surface); other conversations may
+reference a task by id.
+
+**Data model (P6):** id, title, description, state, created, updated,
+conversation_id (1:1 → P2). There is **no user-editable note field** — the card
+shows a read-only status area = the last user / assistant message in the task's
+conversation (derived, not stored). No task ↔ workspace link. Runtime state
+(which tasks are running, running-since) is **in-memory, not in the DB**.
+
+**Execution model** (one global slot pool, two priority tiers):
+- **Slot pool:** `max_parallel_tasks` = total execution slots (server-wide,
+  admin-only, no default, required at setup).
+- **Tier 1 — interactive user conversations** (higher priority): a FIFO queue;
+  each holds a slot for exactly one assistant message, then rotates out (it never
+  holds a slot while waiting for the user's next message).
+- **Tier 2 — task conversations** (lower priority): autonomous; a running task
+  holds its slot continuously until it marks done or blocked.
+- **Preemption:** a Tier-1 conversation that needs a slot with all occupied
+  preempts (pauses) the oldest-running task (earliest running-since) to get one
+  immediately.
+- **Task unblock:** user messages a blocked task → its conversation enters the
+  Tier-1 queue (preempts a task if slots are full) → one assistant response → if
+  work remains it continues autonomously (Tier 2); else it releases the slot.
+- **Scheduler (deterministic):** after Tier 1 is satisfied, fill remaining slots
+  — resume paused in-progress first, then promote todo → in-progress; FIFO
+  (in-progress by pause time, todos by creation time).
+- **Restart:** slot assignments + running-since are in-memory (rebuilt);
+  in-progress tasks resume from their durable conversation history.
+
+**State machine:**
+- `todo` → `in-progress`: automatic — the scheduler promotes a todo task when a
+  free slot is available (not a manual board action).
+- `in-progress` → `done`: the agent (when it finishes — posts the final summary)
+  or the user.
+- `in-progress` → `blocked`: the agent (when stuck, needs user help) or the user.
+- `blocked` → `in-progress`: the user provides input in the task's conversation
+  (resolves the blocker; may trigger preemption to secure a slot).
+- `done` → `todo`: the user overrides (sends it back).
+- **Self-advance:** the agent sets `done` and `blocked` on its own; the user can
+  override any transition. (`in-progress` is set by the scheduler / unblock, not
+  directly by the agent.)
+- **Done summary:** the agent posts a final summary message in the conversation;
+  the card's status area surfaces it as the "what got done" blurb.
+
+---
+
+## 11. Memory model
+
+Profile and memory are distinct:
+
+- **Profile (P1)** = durable, high-signal, small; injected into every system
+  prompt.
+- **Memory (P5)** = the long tail; queried on demand.
+
+The system prompt is a message (role `system`). The request builder always uses
+the **latest** system message + latest summary + turns since. Profile / input
+changes **append** a new system message (no in-place mutation).
+
+Memory access is **tool-based**:
+- `recall(query)` — the model queries memory; the harness retrieves + returns
+  top-N.
+- `remember(facet, statement, ...)` — store a fact; the harness does
+  consolidation-on-write + provenance.
+- Trigger guidance + few-shots live in the model profile (tier 3).
+
+`remember` can be model-, user-, or harness-initiated. Harness-initiated:
+- **Idle reflection:** conversation idle ≥ 1h and no other LLM work running →
+  reflect on the conversation and gather salient memories.
+- **Profile assembly:** a reflection over all memories + the existing profile →
+  an updated profile (which appends a new system message).
+
+**Memory format** (standardized so similarity is checkable deterministically in
+code, then the model judges supersede / merge / keep):
+
+```
+{ facet (agent-invented), statement (canonical free text; indexed + embedded),
+  subject (optional normalized entity), confidence, provenance, timestamps,
+  status, embedding }
+```
+
+Facets are invented by the agent (no fixed taxonomy); curation merges synonym
+facets over time.
+
+**Retrieval** (how `recall` is "fuzzy"):
+- The natural-language query is **not** translated to a SQL predicate. SQL only
+  loads candidates with a fixed query (`WHERE user=? AND status='active'`, +
+  coarse facet). The fuzzy match runs **in Go, in memory**, over the loaded rows.
+- Relevance, tiered:
+  - **Lexical** (in-SQL, deterministic, zero-dep): SQLite FTS5 over
+    statement+facet (BM25, stemming, phrases). Handles word-paraphrase, not
+    synonyms.
+  - **Semantic** (the real "fuzzy"): embed query + statements, cosine in memory.
+    Handles synonyms.
+  - **Deterministic blend** (confidence + recency + access frequency) on top.
+- Lean: FTS5 prefilter + embedding ranker, or embeddings-only; FTS5-only as the
+  zero-dependency fallback (open — see §15).
+- The same embedding pipeline serves consolidation (candidate-finding).
+
+---
+
+## 12. Embeddings & retrieval
+
+- **Embedder:** a local `llama-server` (llama.cpp) running
+  `google/embeddinggemma-2` (Apache 2.0, AGPL-compatible). alcyona treats it as
+  just another OpenAI-compatible `/v1/embeddings` endpoint (localhost) — the
+  same client used for the main models. No cgo, no ONNX; the binary stays pure
+  Go.
+- **Model:** **full multimodal (740M) + mmproj** — text 270M + vision 170M +
+  audio 300M — so image / audio / video embed into the same space as text. GGUF
+  **Q8_0 (~865 MB** = text 310 MB + mmproj ~555 MB, near-lossless).
+  **CPU-only by default** (`-ngl 0`) until a GPU is proven necessary.
+- **Dimensions:** 768-dim native + MRL (truncate to 512 / 256 / 128). Store
+  **512-dim** (MRL) — ~no quality loss, ~3x smaller. Truncation is client-side
+  (llama.cpp returns 768-d; alcyona takes the leading dims + renormalizes).
+- **Cross-modal:** a text query can match an image / audio / video chunk. One
+  embedder serves memories (text path) + all workspace media.
+- **Task prefixes** apply to **text only** (queries: `task: search result |
+  query: ...`; text chunks: `title: {t} | text: {c}`); media get **no** prefix
+  (per the model card).
+- **Two-stage multimodal pipeline:** **find** the asset with embeddings
+  (retrieval), then **understand** it with the aux perception model
+  (comprehension).
+- **Retrieval split:**
+  - Memories + profile + workspace-index → **brute-force in-memory cosine**
+    (small, per-user). No vector DB.
+  - Workspace content (P13) → **Qdrant** (the large chunked / multimodal
+    corpus).
+- **Verify (llama.cpp):** confirm the embedding endpoint produces the correct
+  768-dim vector (mean-pooled + 512→768 projected) for both the text and the
+  multimodal (mmproj) paths. Vision is well-supported; the **audio** path is the
+  one to double-check (llama.cpp audio support is thinner).
+
+---
+
+## 13. Models & sidecars
+
+**Model roles:**
+1. **Main text models** — the conversation / reasoning brain. The admin defines
+   a *set* (server.toml); the user switches among them (per-user default +
+   per-conversation / per-task override). Each main model maps to its own
+   `ModelProfile` (tier 3), so switching model switches profile.
+2. **Aux perception models** (vision / audio / video) — admin-set, **hidden from
+   the user**. Used during a conversation when the agent perceives a non-text
+   asset: the harness sends the asset to the matching aux model and gets back
+   TEXT (a description / transcription / summary) that the agent reasons over.
+   Mapped by asset type; a lighter invocation protocol (not a full tier-3
+   profile). The user experiences "the agent can see / hear / watch."
+3. **Embedder** (embeddinggemma-2, local, always present) — retrieval vectors.
+
+**Provisioning (pulled at initial setup, on the same server):**
+- **Qdrant** (vector DB) — always.
+- **llama.cpp** (`llama-server`) — runs the embedder.
+- **embeddinggemma-2 GGUF** (full multimodal + mmproj, Q8_0, ~865 MB).
+- **ffmpeg** — media decoding for workspace ingest.
+
+**Deployment shape:** alcyona (single binary) + Qdrant + `llama-server` +
+`ffmpeg` (local sidecars) + external models (main text + aux, configured in
+`server.toml`). All local except the main / aux models. Sidecar host:port(s) are
+tier-1 settings. The embedder is always present (memories need it too); Qdrant is
+always present.
+
+---
+
+## 14. Data lifecycle (flow)
+
+- **Conversation → memory → profile.** User / assistant turns are stored as
+  messages (P3). `remember` (model / user / harness) stores a fact as a memory
+  (P5) with provenance back to the messages. Idle reflection + profile assembly
+  distill memories into the profile (P1), appending a new system message.
+- **Workspace upload → searchable.** A file lands in a workspace (P12, `source`
+  recorded). If it is not under `.dni`, an async ingest job chunks + embeds it
+  (P13 → Qdrant) and, for text, FTS5-indexes it; the workspace's agent_notes are
+  refreshed. Moving it into `.dni` retracts it (cancel + de-index).
+- **Task → conversation → execution.** A task owns a conversation (P2). The
+  scheduler promotes `todo` → `in-progress` when a slot is free; the agent runs
+  the conversation, self-advancing to `done` / `blocked`; the done summary is the
+  agent's last message.
+
+---
+
+## 15. Open (runtime — tracked in the design log)
+
+These build **on** the data model above and are intentionally left to runtime
+implementation:
+
+- Task scheduler mechanics (deterministic, FIFO, preemption) — the data-level
+  model is §10.
+- Request builder + streaming to the web UI (SSE vs. WebSocket).
+- User creation + auth (P8, P9) — needed to make "admin-only" concrete; defines
+  the initial server setup flow (`max_parallel_tasks` is required at setup).
+- Exact aux-model invocation protocol; per-main-model `ModelProfile` contents.
+- Audio segment duration; v1 retrieval shape (FTS5+embeddings vs. embeddings-only
+  vs. FTS5-only).
+- Server-level store: user registry in a small `server.db` vs. in `server.toml`.
+- Rework skeleton config loading: drop env vars, go config-file-driven
+  (`-config` flag to locate `server.toml`) + required `-port` arg.
