@@ -85,12 +85,14 @@ the embedder), and `ffmpeg` (media decode).
 
 **Tier 1 — Server settings** (`server.toml`, admin-only):
 - Data dir, auth, logging.
-- Model endpoints: the main-text-model set, the aux vision/audio/video models,
-  and the embedder (the local `llama-server`).
+- **Model catalog** (see §13): the enabled main models + aux models + embedder.
+  Per main model: user-facing name, choice metadata (1–10 scales), max context,
+  execution-slot count (min 1), enabled/disabled. The server can aggregate
+  multiple endpoint providers, each serving multiple models.
+- Aux perception models (vision / audio / video) + the embedder (the local
+  `llama-server`).
 - Sidecar endpoints: Qdrant host:port, `llama-server` host:port, `ffmpeg` path.
 - `max_workspace_size` (global cap on how large a workspace may be).
-- `max_parallel_tasks` (total execution slots — **no default; required at
-  setup**).
 
 **Tier 2 — Agent settings** (`users/<handle>/agent.toml`, per-user):
 - User-facing *preferences* only: tone / verbosity, enabled tools,
@@ -126,7 +128,9 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   entity.
 - **P2 — Conversation.** title, created, last_activity, active/idle state,
   `frozen_system_prompt` (text), prompt_input_versions (staleness check),
-  owner_task_id (0..1; null = a general conversation).
+  owner_task_id (0..1; null = a general conversation), **active_model_id** (1 —
+  the conversation's current model; changeable mid-conversation, which changes
+  the ModelProfile and which per-model slot pool its scheduling uses).
   *1:N → P3 (ordered by seq); 0..1 ← P6 (the task that owns it).*
 - **P3 — Message.** role (`user` / `assistant` / `tool` / `summary`), content,
   seq, time. **The atomic unit of truth; full history is retained** (raw turns +
@@ -138,8 +142,12 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   *N:1 → user; N:M → P3 (provenance link table); 1:0..1 superseded /
   superseded-by.*
 - **P6 — Task.** title, description, state (`todo` / `in-progress` / `done` /
-  `blocked`), created, updated, conversation_id.
-  *1:1 → P2 (its owned conversation); N:1 → user.*
+  `blocked`), created, updated, conversation_id, **depends_on** (0..N parent
+  task ids — a strictly directed acyclic graph). A task's effective model = its
+  owned conversation's active_model_id (auto-assigned to the most-free pool at
+  creation unless a model is requested; overridable by changing the
+  conversation's active model).
+  *1:1 → P2 (its owned conversation); N:1 → user; 0..N → parent P6 (depends_on).*
 - **P7 — Tool call.** tool, args, result, time, success.
   *N:1 → P3 (the assistant message that issued it).*
 - **P8 — Auth session.** (Later, with auth.)
@@ -178,6 +186,8 @@ workspace) — see §8.
 - memory (P5) **1:0..1** → a superseded memory / a superseded-by memory.
 - task (P6) **1:1** → its owned conversation (P2). Other conversations may
   *reference* a task by id (no required FK).
+- task (P6) **N:M** ↔ parent task (P6) via `depends_on` — a strictly **directed
+  acyclic** graph (no cycles); a task runs only when all its parents are `done`.
 - workspace (P11) **1:N** → files (P12) **1:N** → chunks (P13).
 - skill (P10) **1:N** → memories (P5), by ID reference.
 - profile (P1) = view over C2 (basics) + P5 (learned facts).
@@ -207,6 +217,16 @@ workspace) — see §8.
 - **In-flight work is not crash-recovered.** Slot assignments and running state
   are in-memory; on restart, in-progress tasks resume from their durable
   conversation history.
+- **Task dependency gate.** The task dependency graph is strictly directed and
+  acyclic (a cycle-forming edge is rejected at write time). A task is eligible
+  to run only when **all** its `depends_on` parents are `done`. If a parent
+  leaves `done` while a child is executing, the child is **forced back to
+  `todo`** with a system-injected message naming the parent that is no longer
+  done.
+- **Execution is per-model.** Each enabled main model owns a pool of execution
+  slots (min 1); a conversation / task runs in its **model's** pool. A
+  conversation always has exactly **one** active model. There is **no global
+  cap** on total concurrent execution (the per-model sum is the only bound).
 - **Concurrency.** N parallel task loops + the user's foreground session write to
   the same per-user SQLite → **WAL mode + short transactions**.
 
@@ -315,37 +335,67 @@ exactly one conversation** (its execution surface); other conversations may
 reference a task by id.
 
 **Data model (P6):** id, title, description, state, created, updated,
-conversation_id (1:1 → P2). There is **no user-editable note field** — the card
-shows a read-only status area = the last user / assistant message in the task's
-conversation (derived, not stored). No task ↔ workspace link. Runtime state
-(which tasks are running, running-since) is **in-memory, not in the DB**.
+conversation_id (1:1 → P2), **depends_on** (0..N parent task ids). There is
+**no user-editable note field** — the card shows a read-only status area = the
+last user / assistant message in the task's conversation (derived, not stored).
+No task ↔ workspace link. A task's **effective model** is its owned
+conversation's active_model_id (auto-assigned to the most-free pool at creation
+unless a model is requested). Runtime state (which tasks are running,
+running-since) is **in-memory, not in the DB**.
 
-**Execution model** (one global slot pool, two priority tiers):
-- **Slot pool:** `max_parallel_tasks` = total execution slots (server-wide,
-  admin-only, no default, required at setup).
-- **Tier 1 — interactive user conversations** (higher priority): a FIFO queue;
-  each holds a slot for exactly one assistant message, then rotates out (it never
-  holds a slot while waiting for the user's next message).
+**Dependencies:** a task may depend on one or more parent tasks (`depends_on`).
+The dependency graph is **strictly directed and acyclic** — no cycles (a cycle-
+forming edge is rejected at write time). A task is eligible to run **only when
+all its parents are `done`**; a `todo` / `in-progress` / `blocked` parent keeps
+the child gated.
+- **Dependency invalidation:** if a parent leaves `done` (e.g. the user overrides
+  done → todo) while a child is executing, the child **ceases execution**: it is
+  forced back to `todo` with a **system-injected message** in its conversation
+  noting it was forced to todo because parent task `<id>` is no longer done.
+- **Setting dependencies:** the user sets them at task creation and can edit
+  them from the kanban board at any time; the model can also create tasks with
+  dependencies pre-defined.
+
+**Execution model** (per-model slot pools, two priority tiers):
+- **Slot pools are PER MAIN MODEL, not server-wide.** Each enabled main model
+  owns a pool of execution slots (**min 1**); the admin sets the count per model.
+  Which pool a unit of work uses is determined by **its model**. There is **no
+  global cap** on total concurrent execution.
+- **A conversation uses its active model's pool.** A task's effective model is
+  its owned conversation's active_model — auto-assigned at creation to the
+  **most-free** pool (most idle slots; tie-break by model list order) unless a
+  model is requested; the user can override by changing the conversation's
+  active model.
+- **Tier 1 — interactive user conversations** (higher priority): a FIFO queue
+  (per pool); each holds a slot for exactly one assistant message, then rotates
+  out (it never holds a slot while waiting for the user's next message).
 - **Tier 2 — task conversations** (lower priority): autonomous; a running task
-  holds its slot continuously until it marks done or blocked.
-- **Preemption:** a Tier-1 conversation that needs a slot with all occupied
-  preempts (pauses) the oldest-running task (earliest running-since) to get one
-  immediately.
+  holds its slot (in its model's pool) continuously until it marks done or
+  blocked.
+- **Preemption (within a pool):** a Tier-1 conversation that needs a slot in a
+  full model pool preempts (pauses) the oldest-running task **in that pool** to
+  get one immediately. (A conversation on model A cannot preempt a task on model
+  B.)
 - **Task unblock:** user messages a blocked task → its conversation enters the
-  Tier-1 queue (preempts a task if slots are full) → one assistant response → if
-  work remains it continues autonomously (Tier 2); else it releases the slot.
-- **Scheduler (deterministic):** after Tier 1 is satisfied, fill remaining slots
-  — resume paused in-progress first, then promote todo → in-progress; FIFO
-  (in-progress by pause time, todos by creation time).
+  Tier-1 queue (for its model's pool) → one assistant response → if work remains
+  it continues autonomously (Tier 2); else it releases the slot.
+- **Scheduler (deterministic, per pool):** for each pool, after Tier 1 is
+  satisfied, fill remaining slots — resume paused in-progress first, then promote
+  **eligible** todo → in-progress (a todo is eligible only when all its parents
+  are `done`); FIFO (in-progress by pause time, todos by creation time).
 - **Restart:** slot assignments + running-since are in-memory (rebuilt);
   in-progress tasks resume from their durable conversation history.
 
 **State machine:**
-- `todo` → `in-progress`: automatic — the scheduler promotes a todo task when a
-  free slot is available (not a manual board action).
+- `todo` → `in-progress`: automatic — the scheduler promotes a todo task when
+  **(a)** all its `depends_on` parents are `done` **and (b)** a free slot is
+  available in its model's pool (not a manual board action).
 - `in-progress` → `done`: the agent (when it finishes — posts the final summary)
   or the user.
 - `in-progress` → `blocked`: the agent (when stuck, needs user help) or the user.
+- `in-progress` → `todo`: **FORCED** (not a normal transition) on dependency
+  invalidation — a parent left `done` while this task was executing — with a
+  system-injected message naming the parent that is no longer done.
 - `blocked` → `in-progress`: the user provides input in the task's conversation
   (resolves the blocker; may trigger preemption to secure a slot).
 - `done` → `todo`: the user overrides (sends it back).
@@ -460,6 +510,37 @@ facets over time.
    profile). The user experiences "the agent can see / hear / watch."
 3. **Embedder** (embeddinggemma-2, local, always present) — retrieval vectors.
 
+**Model catalog (main models):** the admin configures the main models and the
+server can **aggregate multiple endpoint providers**, each serving multiple
+models (a model = a provider endpoint + model name). For each main model the
+admin sets:
+- a **user-facing name** — independent of the model name used in API calls
+  (what the user sees/picks; the API name stays internal);
+- **choice metadata** shown to the user to help them pick, each a **1–10 scale**
+  (drives a progress-bar UI): reasoning capability, knowledge breadth, execution
+  speed;
+- **max context** — auto-derived from the provider's API data or manually set by
+  the admin, and also surfaced to the user during model selection;
+- **execution-slot count** — ≥1 (slots are per model; see §10);
+- **enabled / disabled** — a disabled model is not user-selectable.
+
+**Model switching / enable-disable rules:**
+- A conversation always has exactly **one** active model; it can be changed mid-
+  conversation. The **in-flight** assistant turn completes on the original
+  model / pool; the new model takes effect from the next turn.
+- A **task** keeps its model for its whole life — no automatic re-assignment to a
+  freer pool; it changes only via its owned conversation's active model (or the
+  admin disabling that model).
+- **Context guard on migration:** if the new model's max context < the old
+  model's, trigger a **context compaction** as part of the migration; if the new
+  model's max context is **< 50%** of the old model's, **disallow** the
+  assignment.
+- **Disabling a model** with active conversations / tasks reassigns each to the
+  **most-free remaining enabled model that passes the context guard** (models
+  that fail the guard are excluded). If **no** remaining enabled model passes
+  the guard — including when the last model is disabled — those conversations
+  **cancel in-flight** (not wait-for-completion).
+
 **Provisioning (pulled at initial setup, on the same server):**
 - **Qdrant** (vector DB) — always.
 - **llama.cpp** (`llama-server`) — runs the embedder.
@@ -485,9 +566,11 @@ always present.
   (P13 → Qdrant) and, for text, FTS5-indexes it; the workspace's agent_notes are
   refreshed. Moving it into `.dni` retracts it (cancel + de-index).
 - **Task → conversation → execution.** A task owns a conversation (P2). The
-  scheduler promotes `todo` → `in-progress` when a slot is free; the agent runs
-  the conversation, self-advancing to `done` / `blocked`; the done summary is the
-  agent's last message.
+  scheduler promotes `todo` → `in-progress` in the task's **model's** pool when
+  all its dependencies are `done` and a slot is free; the agent runs the
+  conversation, self-advancing to `done` / `blocked`; a parent leaving `done`
+  forces a running dependent back to `todo`; the done summary is the agent's
+  last message.
 
 ---
 
@@ -496,11 +579,18 @@ always present.
 These build **on** the data model above and are intentionally left to runtime
 implementation:
 
+- **Web access tools:** `web_browser` is backed EXCLUSIVELY by a user-installed
+  browser extension (sideload in v1; browser-store publishing a later revision)
+  and is unavailable if the extension isn't installed; it returns a clean,
+  bounded page model (deterministic-first, cheap-LLM extraction when it earns
+  its keep), never raw DOM. `web_search` / `web_fetch` are separate,
+  third-party-API (exa) tools — **deferred, not v1.**
 - Task scheduler mechanics (deterministic, FIFO, preemption) — the data-level
   model is §10.
 - Request builder + streaming to the web UI (SSE vs. WebSocket).
 - User creation + auth (P8, P9) — needed to make "admin-only" concrete; defines
-  the initial server setup flow (`max_parallel_tasks` is required at setup).
+  the initial server setup flow (per-model execution-slot counts are set at
+  setup).
 - Exact aux-model invocation protocol; per-main-model `ModelProfile` contents.
 - Audio segment duration; v1 retrieval shape (FTS5+embeddings vs. embeddings-only
   vs. FTS5-only).
