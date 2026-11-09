@@ -134,7 +134,9 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   *1:N → P3 (ordered by seq); 0..1 ← P6 (the task that owns it).*
 - **P3 — Message.** role (`user` / `assistant` / `tool` / `summary`), content,
   seq, time. **The atomic unit of truth; full history is retained** (raw turns +
-  compaction summaries as `role="summary"`).
+  compaction summaries as `role="summary"`). **Embedded + FTS5-indexed —
+  conversation history is searchable** (retrieval covers prior turns, not just
+  memories; see §11).
   *N:1 → P2; 1:N → P7; N:M → P5 (provenance).*
 - **P5 — Memory.** facet, statement (canonical free text; indexed + embedded),
   subject (optional normalized entity), confidence, provenance, timestamps,
@@ -200,7 +202,8 @@ workspace) — see §8.
 
 - **Messages are the atomic source of truth.** Everything derived (memories,
   profile) points back via provenance. Full history (raw turns + compaction
-  summaries) is retained.
+  summaries) is retained. **Messages are embedded + FTS5-indexed — conversation
+  history is searchable, not just memories.**
 - **The system prompt is frozen at conversation start** and stored on the
   conversation (`frozen_system_prompt`). Staleness (inputs changed since the
   freeze) is a derived state, surfaced in the UI; the frozen prompt is always
@@ -458,6 +461,9 @@ facets over time.
 - Lean: FTS5 prefilter + embedding ranker, or embeddings-only; FTS5-only as the
   zero-dependency fallback (open — see §15).
 - The same embedding pipeline serves consolidation (candidate-finding).
+- **Scope:** `recall` also searches **conversation history (P3)** — messages are
+  embedded + FTS5-indexed like memories, so the agent can search prior turns (which
+  may later be distilled into memories).
 
 ---
 
