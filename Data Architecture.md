@@ -56,6 +56,11 @@ The split, in one line each:
 - **Qdrant** = the large chunked / multimodal workspace-content corpus.
   (Memories / profile / the workspace-index are small → brute-force in Go, no
   vector DB.)
+- **Config files are versioned.** `server.toml` carries a top-level `version`
+  key (the schema version). On load, a config older than the running build is
+  migrated in place (one numbered step per schema change); a config newer than
+  the build is refused (the operator must upgrade). The setup wizard writes the
+  current version.
 
 ---
 
@@ -130,7 +135,9 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   `frozen_system_prompt` (text), prompt_input_versions (staleness check),
   owner_task_id (0..1; null = a general conversation), **active_model_id** (1 —
   the conversation's current model; changeable mid-conversation, which changes
-  the ModelProfile and which per-model slot pool its scheduling uses).
+  the ModelProfile and which per-model slot pool its scheduling uses). This
+  holds the **resolved** concrete model id — the user picks by display name and
+  the conversation resolves it (many-to-one, availability-based; §13).
   *1:N → P3 (ordered by seq); 0..1 ← P6 (the task that owns it).*
 - **P3 — Message.** role (`user` / `assistant` / `tool` / `summary`), content,
   seq, time. **The atomic unit of truth; full history is retained** (raw turns +
@@ -546,6 +553,21 @@ admin sets:
   that fail the guard are excluded). If **no** remaining enabled model passes
   the guard — including when the last model is disabled — those conversations
   **cancel in-flight** (not wait-for-completion).
+
+**Many-to-one display-name resolution:** the admin's *user-facing name* for a
+main model need not be unique — several configured models may share one display
+name (the same model on two endpoints for redundancy, or two endpoints of the
+same model). The user picks by **display name**; the conversation resolves that
+name to a **concrete model id** at conversation start and re-resolves whenever
+the user changes the model. Resolution is **availability-based**: among the
+*enabled* models sharing the display name, pick the one with the most idle
+execution slots (most idle capacity), tie-break by catalog order. The
+conversation stores the **resolved model id** (not the display name) and keeps
+it fixed for the rest of the conversation — a later model change re-runs the
+resolution against the newly chosen display name. (Resolution is
+`config.ResolveDisplayName`; the per-model idle-slot count comes from the §10
+scheduler. Until that scheduler exists, the fallback is each model's total slot
+capacity.)
 
 **Provisioning (pulled at initial setup, on the same server):**
 - **Qdrant** (vector DB) — always.
