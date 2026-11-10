@@ -569,6 +569,13 @@ resolution against the newly chosen display name. (Resolution is
 scheduler. Until that scheduler exists, the fallback is each model's total slot
 capacity.)
 
+**Display-name consistency:** all models sharing a display name are configured
+with the **same** choice metadata (reasoning / knowledge / speed) + enabled
+state — the setup wizard enforces this (picking an existing display name in the
+model form inherits + locks those values, so they cannot drift). This keeps the
+user's model choice coherent: the display name is the unit the user picks, and
+its metadata is stable across every underlying model id that serves it.
+
 **Provisioning (pulled at initial setup, on the same server):**
 - **Qdrant** (vector DB) — always.
 - **llama.cpp** (`llama-server`) — runs the embedder.
