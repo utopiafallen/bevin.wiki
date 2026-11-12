@@ -1,4 +1,4 @@
-# Alcyona — Data Architecture
+# bevin — Data Architecture
 
 **Reference for the data layer.** This is the authoritative statement of what
 entities exist, their fields, their relationships, and the data-level
@@ -11,7 +11,7 @@ rationale; this page is the distilled, structured result.
 
 ## 1. Goals & principles
 
-Alcyona is a general-purpose personal assistant agent: a single Go binary
+bevin is a general-purpose personal assistant agent: a single Go binary
 providing a web UI and an agent harness over **external** OpenAI-compatible
 models. Each user's accumulated/learned state is local to that user. The data
 architecture is built around:
@@ -41,7 +41,7 @@ architecture is built around:
 | `users/<handle>/agent.toml` | Tier-2 agent preferences | TOML | per-user |
 | Model profiles (C3) | Tier-3 harness tuning | Go code | per-model |
 | Server store (`server.db`) | User registry (S1) | SQLite | server |
-| `users/<handle>/alcyona.db` | All learned per-user state (P1–P13) | SQLite (+ FTS5) | per-user |
+| `users/<handle>/bevin.db` | All learned per-user state (P1–P13) | SQLite (+ FTS5) | per-user |
 | `users/<handle>/workspaces/<ws>/` | Workspace files (physical) | on-disk | per-user |
 | Qdrant (sidecar) | Workspace-content embeddings (P13) | vector DB | per-user (collection) |
 
@@ -72,7 +72,7 @@ The split, in one line each:
   server.db                      # server-level store: user registry (S1)
   users/
     <handle>/
-      alcyona.db                 # per-user learned state (P1–P13) + FTS5
+      bevin.db                   # per-user learned state (P1–P13) + FTS5
       agent.toml                 # tier 2 (per-user preferences)
       workspaces/
         <workspace>/
@@ -103,7 +103,7 @@ the embedder), and `ffmpeg` (media decode).
 - User-facing *preferences* only: tone / verbosity, enabled tools,
   memory / privacy policy, conversation defaults, user-profile basics (name,
   timezone, language), and the user's default main model.
-- Kept deliberately minimal — alcyona abstracts away LLM / agent complexity.
+- Kept deliberately minimal — bevin abstracts away LLM / agent complexity.
 
 **Tier 3 — Model / harness tuning** (Go code, internal):
 - Prompt framing, tool-calling protocol, context-window management, output
@@ -127,17 +127,22 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
 - **S1 — User account:** handle, display_name, created, status.
   *1:1 → a per-user store; 1:N → that user's data.*
 
-**Per-user store** (`alcyona.db`, one file per user):
+**Per-user store** (`bevin.db`, one file per user):
 
 - **P1 — User profile.** C2 basics + P5 learned facts. A *view*, not a single
   entity.
-- **P2 — Conversation.** title, created, last_activity, active/idle state,
-  `frozen_system_prompt` (text), prompt_input_versions (staleness check),
-  owner_task_id (0..1; null = a general conversation), **active_model_id** (1 —
-  the conversation's current model; changeable mid-conversation, which changes
-  the ModelProfile and which per-model slot pool its scheduling uses). This
-  holds the **resolved** concrete model id — the user picks by display name and
-  the conversation resolves it (many-to-one, availability-based; §13).
+- **P2 — Room** — the single representation of a conversation. title, created,
+  last_activity, active/idle state, `frozen_system_prompt` (text),
+  prompt_input_versions (staleness check), **active_model_id** (1 — the room's
+  current model; changeable mid-conversation, which changes the ModelProfile and
+  which per-model slot pool its scheduling uses; holds the **resolved** concrete
+  model id — the user picks by display name, the room resolves it
+  many-to-one/availability-based; §13). A 1:1 chat is a **2-member room wearing
+  the default/full persona** (the core, P14, `is_full`) — there is no separate
+  "conversation" entity; a task (P6) can start 1:1 and add collaborators later.
+  **Multi-party:** N:M → P16 (room_member) → user (S1) / agent-wearing-a-persona;
+  the room's active persona (0..1 → P14) gates content + tools for its turns
+  (§15). owner_task_id (0..1; null = a general room) links it to an owning task.
   *1:N → P3 (ordered by seq); 0..1 ← P6 (the task that owns it).*
 - **P3 — Message.** role (`user` / `assistant` / `tool` / `summary`), content,
   seq, time. **The atomic unit of truth; full history is retained** (raw turns +
@@ -146,10 +151,11 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   memories; see §11).
   *N:1 → P2; 1:N → P7; N:M → P5 (provenance).*
 - **P5 — Memory.** facet, statement (canonical free text; indexed + embedded),
-  subject (optional normalized entity), confidence, provenance, timestamps,
+  subject (optional normalized entity), confidence, **tags** (≤3, → P15),
+  provenance (which room(s) it was learned in — multi-party), timestamps,
   status (active / superseded), embedding.
-  *N:1 → user; N:M → P3 (provenance link table); 1:0..1 superseded /
-  superseded-by.*
+  *N:1 → user; N:M → P3 (provenance link table); N:M → P15 (tags — the persona
+  content-gate handle, §11/§15); 1:0..1 superseded / superseded-by.*
 - **P6 — Task.** title, description, state (`todo` / `in-progress` / `done` /
   `blocked`), created, updated, conversation_id, **depends_on** (0..N parent
   task ids — a strictly directed acyclic graph). A task's effective model = its
@@ -178,18 +184,43 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   video chunk), offset/range (text) or the segment (media), embedding (512-dim
   MRL). *N:1 → P12; stored in Qdrant.*
 
+**Multi-party & personas (added 2026-11-11):**
+
+- **P14 — Persona.** A *version of the user* the agent can present in a context:
+  voice + a **content ceiling** (the set of allowed P15 tags) + a **tool
+  allowlist** (P18) + posture + assumed_trust + `is_full`. The **core** is just
+  the default persona with `is_full=1` (all tools + all tags, fields locked in
+  the UI) — there is **no separate core/agent entity**; bevin is the medium, and
+  the persona is the user's, expressed through it. *N:1 → user.*
+- **P15 — Tag.** A content facet of a memory (the sensitivity). A shared
+  vocabulary; each persona allows a subset (content gate, §11). New tags land
+  `pending` (in no persona) until the user promotes them. *N:M → P5 (memory
+  tags); N:M → P14 (persona allowed-tags, via `persona_tag`).*
+- **P16 — Room member.** Who is in a room: a user (S1) or an agent wearing a
+  persona (P14). *N:1 → P2 (room); N:1 → persona (P14) for agents.*
+- **P17 — Room trust.** Per-(user, room) live trust level (0..1) — a soft,
+  behavioral dial (posture + notify-to-switch); it never auto-moves hard
+  boundaries (content ceiling, tool allowlist). *N:1 → P2 (room).*
+- **P18 — Tool.** A named capability; a persona's allowlist references tools by
+  id. Deterministic gate at call time. *N:M → P14 (persona allowlist, via
+  `persona_tool`).*
+- **P19 — Review item.** A glanceable, batched surfacing: a low-confidence tag
+  or a new facet pending the user's promotion into a persona. *N:1 → user.*
+
 **Numbering notes:** P4 (a separate summary entity) is folded into P3 as
 `role="summary"`. P8 lands later with auth. P10 has two scopes (user-global +
-workspace) — see §8.
+workspace) — see §8. P14–P19 are the multi-party / persona entities (§15); P2
+subsumes the old "conversation" (a 1:1 is a 2-member room).
 
 ---
 
 ## 6. Relationships & cardinality (summary)
 
-- user (S1) **1:1** → per-user store (`alcyona.db`).
+- user (S1) **1:1** → per-user store (`bevin.db`).
 - user **1:N** → conversations (P2), memories (P5), global skills (P10),
   workspaces (P11), tasks (P6).
-- conversation (P2) **1:N** → messages (P3, ordered by `seq`).
+- room (P2) **1:N** → messages (P3, ordered by `seq`) — the room **is** the
+  conversation (a 1:1 is a 2-member room).
 - message (P3) **1:N** → tool calls (P7); **N:M** → memories (P5) via a
   provenance link table.
 - memory (P5) **1:0..1** → a superseded memory / a superseded-by memory.
@@ -201,7 +232,14 @@ workspace) — see §8.
 - skill (P10) **1:N** → memories (P5), by ID reference.
 - profile (P1) = view over C2 (basics) + P5 (learned facts).
 - **No task ↔ workspace link** — tasks span multiple workspaces; workspace
-  context is a conversation-level concern.
+  context is a room-level concern.
+- room (P2) **N:M** → user (S1) via P16 (room_member); a 1:1 is a 2-member room.
+- room (P2) **0..1** → active persona (P14); the active persona gates content +
+  tools for the room's turns (§15).
+- user **1:N** → persona (P14); persona **N:M** → tag (P15) via `persona_tag`;
+  persona **N:M** → tool (P18) via `persona_tool`.
+- room (P2) **1:N** → room trust (P17); a persona's `is_full=1` = the core (all
+  tools + all tags; fields locked in the UI).
 
 ---
 
@@ -239,6 +277,23 @@ workspace) — see §8.
   cap** on total concurrent execution (the per-model sum is the only bound).
 - **Concurrency.** N parallel task loops + the user's foreground session write to
   the same per-user SQLite → **WAL mode + short transactions**.
+- **No global knowledge base.** There is no server-wide shared memory store; each
+  user's memory is private to their store.
+- **Agent-as-medium tenet.** No table where the agent's own self / goals / mood /
+  relationship-with-you can live — everything is user-owned; the only "learned
+  preferences" are learned *about* the user.
+- **Content gate (strict inclusion, fail-closed).** A memory is recallable under
+  the active persona only if its tag set is a **subset** of the persona's allowed
+  tags, has **≥1 tag**, and **untagged = private**.
+- **Tool gate.** Deterministic at call time against the active persona's allowlist
+  (P18).
+- **Persona-as-state.** A mid-thread persona switch replaces the system prompt
+  (identity is state); the transcript is immutable; the tool allowlist updates for
+  future turns.
+- **Trust is soft-only.** Per-room trust (P17) feeds posture + notify-to-switch;
+  it **never** auto-moves hard boundaries (content ceiling, tool allowlist).
+- **Default-safe curation.** New tags land `pending` (in no persona) until the
+  user promotes them.
 
 ---
 
@@ -253,7 +308,7 @@ thing from a memory (a single fact).
   letting the model recall a referenced memory only if it judges it relevant. A
   skill is thus a higher organization layer / index over several memories.
 - **Two scopes:**
-  - **User-global** (P10, in `alcyona.db`): always injected into the main system
+  - **User-global** (P10, in `bevin.db`): always injected into the main system
     prompt; kept **minimal** (truly cross-workspace playbooks).
   - **Workspace** (files in a workspace's `.skills/`): injected when that
     workspace is loaded; workspace-specific playbooks. Same format both places.
@@ -466,18 +521,21 @@ facets over time.
     Handles synonyms.
   - **Deterministic blend** (confidence + recency + access frequency) on top.
 - Lean: FTS5 prefilter + embedding ranker, or embeddings-only; FTS5-only as the
-  zero-dependency fallback (open — see §15).
+  zero-dependency fallback (open — see §16).
 - The same embedding pipeline serves consolidation (candidate-finding).
 - **Scope:** `recall` also searches **conversation history (P3)** — messages are
   embedded + FTS5-indexed like memories, so the agent can search prior turns (which
   may later be distilled into memories).
+- **Persona content gate:** `recall` results are post-filtered through the active
+  persona's allowed tags (strict inclusion, ≥1 tag, untagged = private) — the gate
+  is enforced at retrieval, not on the LLM (§15).
 
 ---
 
 ## 12. Embeddings & retrieval
 
 - **Embedder:** a local `llama-server` (llama.cpp) running
-  `google/embeddinggemma-2` (Apache 2.0, AGPL-compatible). alcyona treats it as
+  `google/embeddinggemma-2` (Apache 2.0, AGPL-compatible). bevin treats it as
   just another OpenAI-compatible `/v1/embeddings` endpoint (localhost) — the
   same client used for the main models. No cgo, no ONNX; the binary stays pure
   Go.
@@ -487,7 +545,7 @@ facets over time.
   **CPU-only by default** (`-ngl 0`) until a GPU is proven necessary.
 - **Dimensions:** 768-dim native + MRL (truncate to 512 / 256 / 128). Store
   **512-dim** (MRL) — ~no quality loss, ~3x smaller. Truncation is client-side
-  (llama.cpp returns 768-d; alcyona takes the leading dims + renormalizes).
+  (llama.cpp returns 768-d; bevin takes the leading dims + renormalizes).
 - **Cross-modal:** a text query can match an image / audio / video chunk. One
   embedder serves memories (text path) + all workspace media.
 - **Task prefixes** apply to **text only** (queries: `task: search result |
@@ -582,7 +640,7 @@ its metadata is stable across every underlying model id that serves it.
 - **embeddinggemma-2 GGUF** (full multimodal + mmproj, Q8_0, ~865 MB).
 - **ffmpeg** — media decoding for workspace ingest.
 
-**Deployment shape:** alcyona (single binary) + Qdrant + `llama-server` +
+**Deployment shape:** bevin (single binary) + Qdrant + `llama-server` +
 `ffmpeg` (local sidecars) + external models (main text + aux, configured in
 `server.toml`). All local except the main / aux models. Sidecar host:port(s) are
 tier-1 settings. The embedder is always present (memories need it too); Qdrant is
@@ -609,7 +667,34 @@ always present.
 
 ---
 
-## 15. Open (runtime — tracked in the design log)
+## 15. Multi-party rooms & personas (concept — details in the design log)
+
+The entities above (P14–P19, the P2/P5 extensions, the §6/§7 invariants, the §11
+gate) are the data-layer half. How it runs:
+
+- **Room = the conversation.** A room is the single representation of a
+  conversation (P2); a 1:1 is a 2-member room wearing the default/full persona
+  (the core). There is no separate "conversation" entity.
+- **Speaker-prefix transcript.** Every participant line is `Name: ...`; the agent
+  maps roles by "is this me?" (its own lines = `assistant`, everyone else =
+  `user`). The system prompt is frozen (no changing roster in it) so prefix
+  caching survives.
+- **Decide-to-respond once.** A single authoritative step (deterministic routing +
+  a small decision model) decides whether the agent replies; the main model must
+  not veto. `NO_REPLY` = silence (the decision is stored, not just the
+  completion).
+- **Concurrency + context.** N per-agent prompt assemblies → N parallel
+  completions → outputs appended back. Context = truncate / summarize / retrieve a
+  window; trimming the middle resets that call's prefix cache (accepted).
+- **Mid-thread persona switch.** Transcript immutable; replace the system prompt;
+  the tool allowlist updates for future turns; cache resets for that agent; no
+  signaling.
+- **Curation loop + review queue.** The agent tags at creation (≤3, marked
+  uncertain); the user's surface is the tag vocabulary + per-persona allowed sets
+  + a glanceable low-confidence review (P19) — never per-memory editing. New
+  facets land `pending` until promoted.
+
+## 16. Open (runtime — tracked in the design log)
 
 These build **on** the data model above and are intentionally left to runtime
 implementation:
