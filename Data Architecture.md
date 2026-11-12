@@ -525,7 +525,7 @@ facets over time.
     Handles synonyms.
   - **Deterministic blend** (confidence + recency + access frequency) on top.
 - Lean: FTS5 prefilter + embedding ranker, or embeddings-only; FTS5-only as the
-  zero-dependency fallback (open — see §16).
+  zero-dependency fallback (open — tracked in the design log).
 - The same embedding pipeline serves consolidation (candidate-finding).
 - **Scope:** `recall` also searches **conversation history (P3)** — messages are
   embedded + FTS5-indexed like memories, so the agent can search prior turns (which
@@ -697,32 +697,3 @@ gate) are the data-layer half. How it runs:
   uncertain); the user's surface is the tag vocabulary + per-persona allowed sets
   + a glanceable low-confidence review (P19) — never per-memory editing. New
   facets land `pending` until promoted.
-
-## 16. Open (runtime — tracked in the design log)
-
-These build **on** the data model above and are intentionally left to runtime
-implementation:
-
-- **Web access tools:** `web_browser` is backed EXCLUSIVELY by a user-installed
-  browser extension (sideload in v1; browser-store publishing a later revision)
-  and is unavailable if the extension isn't installed; it returns a clean,
-  bounded page model (deterministic-first, cheap-LLM extraction when it earns
-  its keep), never raw DOM. `web_search` / `web_fetch` are separate,
-  third-party-API (exa) tools — **deferred, not v1.**
-- Task scheduler mechanics (deterministic, FIFO, preemption) — the data-level
-  model is §10.
-- Request builder + streaming to the web UI — **DECIDED (SSE):** streaming via
-  `POST /api/conversations/{id}/messages/stream` (text/event-stream; "message"
-  events for deltas + a "done" event with the conversation id, the full reply,
-  and the API-reported usage from the final chunk). The OAI wire requests
-  `stream_options.include_usage`; Anthropic reports it via `message_delta`. The
-  non-streaming endpoint remains (design log: "Streaming to the web UI").
-- User creation + auth (P8, P9) — needed to make "admin-only" concrete; defines
-  the initial server setup flow (per-model execution-slot counts are set at
-  setup).
-- Exact aux-model invocation protocol; per-main-model `ModelProfile` contents.
-- Audio segment duration; v1 retrieval shape (FTS5+embeddings vs. embeddings-only
-  vs. FTS5-only).
-- Server-level store: user registry in a small `server.db` vs. in `server.toml`.
-- Rework skeleton config loading: drop env vars, go config-file-driven
-  (`-config` flag to locate `server.toml`) + required `-port` arg.
