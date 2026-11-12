@@ -97,6 +97,9 @@ the embedder), and `ffmpeg` (media decode).
 - Aux perception models (vision / audio / video) + the embedder (the local
   `llama-server`).
 - Sidecar endpoints: Qdrant host:port, `llama-server` host:port, `ffmpeg` path.
+- **Email notifications** (optional): a `[email]` section — the SMTP sender
+  (host / port / username / password / from; STARTTLS) for the server to notify
+  users + the admin (design log: "Email notifications").
 - `max_workspace_size` (global cap on how large a workspace may be).
 
 **Tier 2 — Agent settings** (`users/<handle>/agent.toml`, per-user):
@@ -124,8 +127,9 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
 - **C3 — Model profile** (Go code): per-main-model harness behavior (tier 3).
 
 **Server-level store:**
-- **S1 — User account:** handle, display_name, created, status.
-  *1:1 → a per-user store; 1:N → that user's data.*
+- **S1 — User account:** handle, display_name, created, status, **email** (the
+  notification address; self-service + admin-set — see §4). *1:1 → a per-user
+  store; 1:N → that user's data.*
 
 **Per-user store** (`bevin.db`, one file per user):
 
@@ -707,7 +711,12 @@ implementation:
   third-party-API (exa) tools — **deferred, not v1.**
 - Task scheduler mechanics (deterministic, FIFO, preemption) — the data-level
   model is §10.
-- Request builder + streaming to the web UI (SSE vs. WebSocket).
+- Request builder + streaming to the web UI — **DECIDED (SSE):** streaming via
+  `POST /api/conversations/{id}/messages/stream` (text/event-stream; "message"
+  events for deltas + a "done" event with the conversation id, the full reply,
+  and the API-reported usage from the final chunk). The OAI wire requests
+  `stream_options.include_usage`; Anthropic reports it via `message_delta`. The
+  non-streaming endpoint remains (design log: "Streaming to the web UI").
 - User creation + auth (P8, P9) — needed to make "admin-only" concrete; defines
   the initial server setup flow (per-model execution-slot counts are set at
   setup).
