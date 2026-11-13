@@ -280,7 +280,15 @@ subsumes the old "conversation" (a 1:1 is a 2-member room).
   conversation always has exactly **one** active model. There is **no global
   cap** on total concurrent execution (the per-model sum is the only bound).
 - **Concurrency.** N parallel task loops + the user's foreground session write to
-  the same per-user SQLite → **WAL mode + short transactions**.
+  the same per-user SQLite → **WAL mode + short transactions + per-connection
+  pragmas + IMMEDIATE write transactions.** The per-connection settings
+  (journal_mode WAL, foreign_keys, synchronous NORMAL, **busy_timeout 10 s**)
+  live in the DSN so every pooled connection gets them (a one-shot Exec after
+  Open only reaches the first connection the pool hands out). All write
+  transactions BEGIN IMMEDIATE: a deferred tx that reads first and then
+  upgrades to a writer fails with SQLITE_LOCKED while another connection is
+  writing — an error busy_timeout does not retry. Plain reads are autocommit
+  and pay nothing for the write lock.
 - **No global knowledge base.** There is no server-wide shared memory store; each
   user's memory is private to their store.
 - **Agent-as-medium tenet.** No table where the agent's own self / goals / mood /
