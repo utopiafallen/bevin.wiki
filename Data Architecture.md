@@ -127,8 +127,12 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
 - **C3 — Model profile** (Go code): per-main-model harness behavior (tier 3).
 
 **Server-level store:**
-- **S1 — User account:** handle, display_name, created, status, **email** (the
-  notification address; self-service + admin-set — see §4). *1:1 → a per-user
+- **S1 — User account:** handle, display_name, created, status, **email**
+  (the notification address; self-service + admin-set — see §4),
+  **idp + idp_subject** (sign-in origin: empty = an internal password
+  account, "oauth" = auto-provisioned from an external IdP, keyed by that
+  provider's stable subject — store v3; the server is always its own IdP,
+  the OAuth entry path is additive — design log). *1:1 → a per-user
   store; 1:N → that user's data.*
 
 **Per-user store** (`bevin.db`, one file per user):
