@@ -446,14 +446,22 @@ at shutdown resets to `todo` on boot and is worked again (re-runs supersede-
 merge safely).
 
 **Minimal runner (v1, 2026-11-20):** tasks are spawned by a harness method
-(no model-facing tool, no task API yet — the first caller is the learning
-re-design). Spawn creates the task + its owned conversation and dispatches it:
-the task's turn runs through the SAME per-model slot pools as interactive
-turns (shared FIFO; preemption is a later increment). A done task's final
-reply is its **completion summary**, posted to the origin conversation (the
-audit trail — what the agent did and learned); with no origin it stays in the
-task conversation. A model/infra failure → `blocked`, with the failure
-recorded as the task conversation's last message (the card's status area).
+(SPAWN stays harness-only — no task API yet; the first caller is the
+learning re-design). Spawn creates the task + its owned conversation and
+dispatches it: the task's turn runs through the SAME per-model slot pools as
+interactive turns (shared FIFO; preemption is a later increment). The working
+model reports the outcome with the `advance_task` tool (state `done` /
+`blocked` + optional note) — the task system's one model-facing surface; the
+tool is offered ONLY in the task's owned conversation (keyed on the
+conversation's owner_task_id — the reverse of the 1:1 link, stamped at link
+time), so it can never touch another task's state. When the model doesn't
+report, the harness settles it: clean turn → `done`, model/infra failure →
+`blocked` (an infra failure beats any report — it is objective). A done OR
+blocked task's final reply is its **completion summary**, posted to the
+origin conversation (the audit trail — what the agent did, learned, or is
+stuck on; the report's note posts ahead of it); with no origin it stays in
+the task conversation. A model/infra failure is also recorded as the task
+conversation's last message (the card's status area).
 
 **Dependencies:** a task may depend on one or more parent tasks (`depends_on`).
 The dependency graph is **strictly directed and acyclic** — no cycles (a cycle-
