@@ -100,6 +100,15 @@ the embedder), and `ffmpeg` (media decode).
 - **Email notifications** (optional): a `[email]` section — the SMTP sender
   (host / port / username / password / from; STARTTLS) for the server to notify
   users + the admin (design log: "Email notifications").
+- **Tool settings** (optional): a `[tools]` section (v1: `[tools.web_search]`)
+  — `enabled` (off by default; off = the tool is not offered to the model at
+  all — the agent searches via web_browser search-engine tabs instead),
+  `provider` (v1: "exa"; the build's provider registry is the single source of
+  truth for validation, the admin UI's select, and runtime resolution — adding
+  a search provider = one new `websearch.Provider` implementation + registry
+  entry, the tool itself stays provider-agnostic), `api_key` (secret; the
+  admin API never returns it — only `has_api_key` — and a blank key on save
+  keeps the stored one).
 - `max_workspace_size` (global cap on how large a workspace may be).
 
 **Tier 2 — Agent settings** (`users/<handle>/agent.toml`, per-user):
@@ -165,12 +174,16 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   *N:1 → user; N:M → P3 (provenance link table); N:M → P15 (tags — the persona
   content-gate handle, §11/§15); 1:0..1 superseded / superseded-by.*
 - **P6 — Task.** title, description, state (`todo` / `in-progress` / `done` /
-  `blocked`), created, updated, conversation_id, **depends_on** (0..N parent
-  task ids — a strictly directed acyclic graph). A task's effective model = its
-  owned conversation's active_model_id (auto-assigned to the most-free pool at
-  creation unless a model is requested; overridable by changing the
-  conversation's active model).
-  *1:1 → P2 (its owned conversation); N:1 → user; 0..N → parent P6 (depends_on).*
+  `blocked` / `canceled` — canceled = abandoned before it completed; terminal,
+  code-only in v1, the column is unconstrained TEXT), created, updated,
+  conversation_id, **origin_conversation_id** (0..1 → P2, the conversation
+  the task was created from — its completion summary posts there, the audit
+  trail), **depends_on** (0..N parent task ids — a strictly directed acyclic
+  graph). A task's effective model = its owned conversation's active_model_id
+  (in v1: inherited from the origin conversation, or the user default with no
+  origin; overridable by changing the conversation's active model).
+  *1:1 → P2 (its owned conversation); 0..1 → P2 (origin conversation, the
+  completion-summary destination); N:1 → user; 0..N → parent P6 (depends_on).*
 - **P7 — Tool call.** tool, args, result, time, success.
   *N:1 → P3 (the assistant message that issued it).*
 - **P8 — Auth session.** (Later, with auth.)
@@ -411,18 +424,36 @@ docs) → feed those into multimodal perception + embedding.
 ## 10. Tasks
 
 A **task** is a user-level work item, above workspaces, tracked on a kanban board
-(4 states: `todo` / `in-progress` / `done` / `blocked`). Each task **owns
-exactly one conversation** (its execution surface); other conversations may
+(5 states: `todo` / `in-progress` / `done` / `blocked` / `canceled` — canceled =
+abandoned before it completed; terminal). Each task **owns exactly one
+conversation** (its execution surface — a normal agent conversation: the regular
+system prompt and the full tool surface; a task is a unit of work the agent
+works done, not a prompt override); other conversations may
 reference a task by id.
 
 **Data model (P6):** id, title, description, state, created, updated,
-conversation_id (1:1 → P2), **depends_on** (0..N parent task ids). There is
+conversation_id (1:1 → P2, the owned conversation),
+**origin_conversation_id** (0..1 → P2, the conversation the task was created
+from — its completion summary posts there), **depends_on** (0..N parent task
+ids). There is
 **no user-editable note field** — the card shows a read-only status area = the
 last user / assistant message in the task's conversation (derived, not stored).
 No task ↔ workspace link. A task's **effective model** is its owned
-conversation's active_model_id (auto-assigned to the most-free pool at creation
-unless a model is requested). Runtime state (which tasks are running,
-running-since) is **in-memory, not in the DB**.
+conversation's active_model_id (in v1: inherited from the origin conversation,
+or the user default with no origin). Runtime state (which tasks are running,
+their live run contexts) is **in-memory, not in the DB** — a task in-progress
+at shutdown resets to `todo` on boot and is worked again (re-runs supersede-
+merge safely).
+
+**Minimal runner (v1, 2026-11-20):** tasks are spawned by a harness method
+(no model-facing tool, no task API yet — the first caller is the learning
+re-design). Spawn creates the task + its owned conversation and dispatches it:
+the task's turn runs through the SAME per-model slot pools as interactive
+turns (shared FIFO; preemption is a later increment). A done task's final
+reply is its **completion summary**, posted to the origin conversation (the
+audit trail — what the agent did and learned); with no origin it stays in the
+task conversation. A model/infra failure → `blocked`, with the failure
+recorded as the task conversation's last message (the card's status area).
 
 **Dependencies:** a task may depend on one or more parent tasks (`depends_on`).
 The dependency graph is **strictly directed and acyclic** — no cycles (a cycle-
