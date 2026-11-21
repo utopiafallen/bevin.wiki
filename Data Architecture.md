@@ -434,8 +434,8 @@ reference a task by id.
 **Data model (P6):** id, title, description, state, created, updated,
 conversation_id (1:1 → P2, the owned conversation),
 **origin_conversation_id** (0..1 → P2, the conversation the task was created
-from — its completion summary posts there), **depends_on** (0..N parent task
-ids). There is
+from — its completion summary posts there; schema v4 step), **depends_on**
+(0..N parent task ids). There is
 **no user-editable note field** — the card shows a read-only status area = the
 last user / assistant message in the task's conversation (derived, not stored).
 No task ↔ workspace link. A task's **effective model** is its owned
