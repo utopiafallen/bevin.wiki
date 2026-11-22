@@ -484,8 +484,9 @@ in-context); curation is the OUT-OF-CONTEXT enforcement of the memory policy
 in the system prompt (the single source of the policy — the task description
 references it, it does not restate it). GROWTH-ONLY trigger (no clock): after
 a memory persists (the remember handler — the only live growth path; the
-timer-based idle learning pass is disabled), the store is counted past the
-watermark and a `memory curation` task spawns at >= 10 new rows. The task's
+old timer-based idle learning pass was removed 2026-11-21), the store is
+counted past the watermark and a `memory curation` task spawns at >= 10 new
+rows. The task's
 description carries a **CLOSED** range [watermark+1, max memory id], FIXED AT
 SPAWN and stored on the task row (memory_start / memory_end) — parallel
 sessions may add memories mid-run; the curator must not chase them (no
@@ -601,8 +602,8 @@ Memory access is **tool-based**:
   completed curation (STATEMENTS ONLY, no transcript), prunes / consolidates
   via supersede, adds no new captures, and as its FINAL step updates the
   profile KVs (the profile's sole model-side writer, `set_profile`).
-  Replaces the earlier idle-reflection idea (the timer-based pass is
-  disabled; the machinery is intact).
+  Replaces the earlier idle-reflection idea (the timer-based pass was
+  REMOVED 2026-11-21).
 
 **Memory format** (standardized so similarity is checkable deterministically in
 code, then the model judges supersede / merge / keep):
