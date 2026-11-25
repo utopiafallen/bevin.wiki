@@ -97,6 +97,18 @@ the embedder), and `ffmpeg` (media decode).
 - Aux perception models (vision / audio / video) + the embedder (the local
   `llama-server`).
 - Sidecar endpoints: Qdrant host:port, `llama-server` host:port, `ffmpeg` path.
+- **Email notifications** (optional): a `[email]` section — the SMTP sender
+  (host / port / username / password / from; STARTTLS) for the server to notify
+  users + the admin (design log: "Email notifications").
+- **Tool settings** (optional): a `[tools]` section (v1: `[tools.web_search]`)
+  — `enabled` (off by default; off = the tool is not offered to the model at
+  all — the agent searches via web_browser search-engine tabs instead),
+  `provider` (v1: "exa"; the build's provider registry is the single source of
+  truth for validation, the admin UI's select, and runtime resolution — adding
+  a search provider = one new `websearch.Provider` implementation + registry
+  entry, the tool itself stays provider-agnostic), `api_key` (secret; the
+  admin API never returns it — only `has_api_key` — and a blank key on save
+  keeps the stored one).
 - `max_workspace_size` (global cap on how large a workspace may be).
 
 **Tier 2 — Agent settings** (`users/<handle>/agent.toml`, per-user):
@@ -124,13 +136,21 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
 - **C3 — Model profile** (Go code): per-main-model harness behavior (tier 3).
 
 **Server-level store:**
-- **S1 — User account:** handle, display_name, created, status.
-  *1:1 → a per-user store; 1:N → that user's data.*
+- **S1 — User account:** handle, display_name, created, status, **email**
+  (the notification address; self-service + admin-set — see §4),
+  **idp + idp_subject** (sign-in origin: empty = an internal password
+  account, "oauth" = auto-provisioned from an external IdP, keyed by that
+  provider's stable subject — store v3; the server is always its own IdP,
+  the OAuth entry path is additive — design log). *1:1 → a per-user
+  store; 1:N → that user's data.*
 
 **Per-user store** (`bevin.db`, one file per user):
 
-- **P1 — User profile.** C2 basics + P5 learned facts. A *view*, not a single
-  entity.
+- **P1 — User profile.** C2 basics + P5 learned facts + profile KVs (key /
+  value / source / updated_at — distilled, durable notes; the curation task
+  is the sole model-side writer, via the `set_profile` tool — the profile
+  page shows the facts (active memories) and the profile KVs side by side).
+  A *view*, not a single entity.
 - **P2 — Room** — the single representation of a conversation. title, created,
   last_activity, active/idle state, `frozen_system_prompt` (text),
   prompt_input_versions (staleness check), **active_model_id** (1 — the room's
@@ -157,12 +177,20 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   *N:1 → user; N:M → P3 (provenance link table); N:M → P15 (tags — the persona
   content-gate handle, §11/§15); 1:0..1 superseded / superseded-by.*
 - **P6 — Task.** title, description, state (`todo` / `in-progress` / `done` /
-  `blocked`), created, updated, conversation_id, **depends_on** (0..N parent
-  task ids — a strictly directed acyclic graph). A task's effective model = its
-  owned conversation's active_model_id (auto-assigned to the most-free pool at
-  creation unless a model is requested; overridable by changing the
-  conversation's active model).
-  *1:1 → P2 (its owned conversation); N:1 → user; 0..N → parent P6 (depends_on).*
+  `blocked` / `canceled` — canceled = abandoned before it completed; terminal,
+  code-only in v1, the column is unconstrained TEXT), created, updated,
+  conversation_id (0..1 — created at dispatch, with the resolved model; a
+  `todo` task may not have one yet), **origin_conversation_id** (0..1 → P2,
+  the conversation the task was created from — its completion summary posts
+  there, the audit trail; never implies a model), **model** (0..1 explicit
+  model target, nullable — schema v5), **memory_start / memory_end** (the
+  curation task's closed range of memory ids, fixed at spawn, nullable on
+  non-curation tasks — schema v5), **depends_on** (0..N parent task ids — a
+  strictly directed acyclic graph). Task model rule: the explicit target when
+  set (at creation, or via the column while the task is `todo`), else ANY
+  AVAILABLE main model — the least-loaded pool, resolved at dispatch.
+  *1:1 → P2 (its owned conversation); 0..1 → P2 (origin conversation, the
+  completion-summary destination); N:1 → user; 0..N → parent P6 (depends_on).*
 - **P7 — Tool call.** tool, args, result, time, success.
   *N:1 → P3 (the assistant message that issued it).*
 - **P8 — Auth session.** (Later, with auth.)
@@ -276,7 +304,15 @@ subsumes the old "conversation" (a 1:1 is a 2-member room).
   conversation always has exactly **one** active model. There is **no global
   cap** on total concurrent execution (the per-model sum is the only bound).
 - **Concurrency.** N parallel task loops + the user's foreground session write to
-  the same per-user SQLite → **WAL mode + short transactions**.
+  the same per-user SQLite → **WAL mode + short transactions + per-connection
+  pragmas + IMMEDIATE write transactions.** The per-connection settings
+  (journal_mode WAL, foreign_keys, synchronous NORMAL, **busy_timeout 10 s**)
+  live in the DSN so every pooled connection gets them (a one-shot Exec after
+  Open only reaches the first connection the pool hands out). All write
+  transactions BEGIN IMMEDIATE: a deferred tx that reads first and then
+  upgrades to a writer fails with SQLITE_LOCKED while another connection is
+  writing — an error busy_timeout does not retry. Plain reads are autocommit
+  and pay nothing for the write lock.
 - **No global knowledge base.** There is no server-wide shared memory store; each
   user's memory is private to their store.
 - **Agent-as-medium tenet.** No table where the agent's own self / goals / mood /
@@ -395,18 +431,86 @@ docs) → feed those into multimodal perception + embedding.
 ## 10. Tasks
 
 A **task** is a user-level work item, above workspaces, tracked on a kanban board
-(4 states: `todo` / `in-progress` / `done` / `blocked`). Each task **owns
-exactly one conversation** (its execution surface); other conversations may
+(5 states: `todo` / `in-progress` / `done` / `blocked` / `canceled` — canceled =
+abandoned before it completed; terminal). Each task **owns exactly one
+conversation** (its execution surface — a normal agent conversation: the regular
+system prompt and the full tool surface; a task is a unit of work the agent
+works done, not a prompt override); other conversations may
 reference a task by id.
 
 **Data model (P6):** id, title, description, state, created, updated,
-conversation_id (1:1 → P2), **depends_on** (0..N parent task ids). There is
-**no user-editable note field** — the card shows a read-only status area = the
-last user / assistant message in the task's conversation (derived, not stored).
-No task ↔ workspace link. A task's **effective model** is its owned
-conversation's active_model_id (auto-assigned to the most-free pool at creation
-unless a model is requested). Runtime state (which tasks are running,
-running-since) is **in-memory, not in the DB**.
+conversation_id (0..1 → P2, the owned conversation — created at dispatch with
+the resolved model; a `todo` task is a row, not yet a conversation),
+**origin_conversation_id** (0..1 → P2, the conversation the task was created
+from — its completion summary posts there; schema v4 step; never implies a
+model), **model** (0..1 explicit model target; schema v5),
+**memory_start / memory_end** (the curation task's closed range of memory
+ids, fixed at spawn; schema v5), **depends_on** (0..N parent task ids).
+There is **no user-editable note field** — the card shows a read-only status
+area = the last user / assistant message in the task's conversation (derived,
+not stored). No task ↔ workspace link. **Task model rule** (2026-11-21,
+user): a task runs on its explicit model target when it carries one (set at
+creation, or via the column while the task is `todo` — an override made
+during a turn applies at the next dispatch), else on ANY AVAILABLE main
+model — the least-loaded pool, ties by config order, resolved at DISPATCH
+(availability is only meaningful then); the origin conversation NEVER implies
+a model (it is the completion summary's destination only). Runtime state
+(which tasks are running, their live run contexts) is **in-memory, not in the
+DB** — a task in-progress at shutdown resets to `todo` on boot and is worked
+again (re-runs supersede-merge safely).
+
+**Minimal runner (v1, 2026-11-20):** tasks are spawned by a harness method
+(SPAWN stays harness-only — no task API yet; the first caller is the memory
+curation task, below). Spawn creates the task row and dispatches it (the
+owned conversation is created at dispatch, with the dispatch-time resolved
+model): the task's turn runs through the SAME per-model slot pools as
+interactive turns (shared FIFO; preemption is a later increment). The working
+model reports the outcome with the `advance_task` tool (state `done` /
+`blocked` + optional note) — the task system's one model-facing surface; the
+tool is offered ONLY in the task's owned conversation (keyed on the
+conversation's owner_task_id — the reverse of the 1:1 link, stamped at link
+time), so it can never touch another task's state. When the model doesn't
+report, the harness settles it: clean turn → `done`, model/infra failure →
+`blocked` (an infra failure beats any report — it is objective). A done OR
+blocked task's final reply is its **completion summary**, posted to the
+origin conversation (the audit trail — what the agent did, learned, or is
+stuck on; the report's note posts ahead of it); with no origin it stays in
+the task conversation. A model/infra failure is also recorded as the task
+the task conversation's last message (the card's status area).
+
+**Curation task (2026-11-21):** the maintenance path of the learning-loop
+re-design — mid-turn `remember` is the CAPTURE path (opportunistic,
+in-context); curation is the OUT-OF-CONTEXT enforcement of the memory policy
+in the system prompt (the single source of the policy — the task description
+references it, it does not restate it). GROWTH-ONLY trigger (no clock): after
+a memory persists (the remember handler — the only live growth path; the
+old timer-based idle learning pass was removed 2026-11-21), the store is
+counted past the watermark and a `memory curation` task spawns at >= 10 new
+rows. The task's
+description carries a **CLOSED** range [watermark+1, max memory id], FIXED AT
+SPAWN and stored on the task row (memory_start / memory_end) — parallel
+sessions may add memories mid-run; the curator must not chase them (no
+surprise, no infinite work), arrivals outside the range wait for the next
+pass. Spawn guard: no spawn while a curation task is `todo` / `in-progress`;
+`blocked` is terminal, so the next threshold crossing spawns a fresh attempt
+(the blocked run stays as audit). The curator judges from the STATEMENT ALONE
+(no transcript access — the store must stay maintainable from its own text),
+prunes / consolidates via supersede (never delete — the store invariant), and
+adds NO new memories (capture stays the mid-turn path). **FINAL STEP: update
+the profile KVs** (the distilled "bevin's understanding of the user" — a
+handful of small key: value notes) via `set_profile` — the profile's sole
+model-side writer (offered AND accepted only in the curation task's
+conversation: the wire filter withholds the tool everywhere else and the
+executor refuses direct calls from anywhere else, the advance_task
+defense-in-depth pattern). Watermark = the MAX memory_end of DONE curation
+tasks (a blocked run's range is retried at the next crossing, not skipped;
+the watermark lives on the task rows, not the profile KVs — those are
+user-facing curated content). Settlement: clean end → `done` + a summary in
+the task conversation (no origin — the task conversation,
+"task: memory curation", IS the audit trail); infra/model failure →
+`blocked`. The range width bounds the run (a burst of 100 new memories
+splits across runs via the watermark — the turn stays bounded, the store
+converges).
 
 **Dependencies:** a task may depend on one or more parent tasks (`depends_on`).
 The dependency graph is **strictly directed and acyclic** — no cycles (a cycle-
@@ -426,11 +530,12 @@ the child gated.
   owns a pool of execution slots (**min 1**); the admin sets the count per model.
   Which pool a unit of work uses is determined by **its model**. There is **no
   global cap** on total concurrent execution.
-- **A conversation uses its active model's pool.** A task's effective model is
-  its owned conversation's active_model — auto-assigned at creation to the
-  **most-free** pool (most idle slots; tie-break by model list order) unless a
-  model is requested; the user can override by changing the conversation's
-  active model.
+- **A conversation uses its active model's pool.** A task's model is the
+  task model rule (2026-11-21): the explicit target when the task carries
+  one, else ANY AVAILABLE main model — the **least-loaded** pool (busy +
+  queued; a model with no pool yet is load 0; tie-break by config order),
+  resolved at dispatch — the origin conversation never implies a model;
+  overridable via the task's model column while it is `todo`.
 - **Tier 1 — interactive user conversations** (higher priority): a FIFO queue
   (per pool); each holds a slot for exactly one assistant message, then rotates
   out (it never holds a slot while waiting for the user's next message).
@@ -480,9 +585,14 @@ Profile and memory are distinct:
   prompt.
 - **Memory (P5)** = the long tail; queried on demand.
 
-The system prompt is a message (role `system`). The request builder always uses
-the **latest** system message + latest summary + turns since. Profile / input
-changes **append** a new system message (no in-place mutation).
+The system prompt is a message (role `system`). The request builder always
+uses the system prompt + latest summary + turns since. The profile is **baked
+into the system prompt at conversation creation** and **re-baked at each
+compaction event** from the current P1 KVs (design log 2026-11-25) — the KVs
+remain supersede-only (never edited in place) and the prompt's core text is
+never rewritten; only the trailing profile section is refreshed, riding the
+compaction's cache invalidation (the KV proxy matches content prefixes, so
+the refresh is cache-neutral).
 
 Memory access is **tool-based**:
 - `recall(query)` — the model queries memory; the harness retrieves + returns
@@ -492,10 +602,13 @@ Memory access is **tool-based**:
 - Trigger guidance + few-shots live in the model profile (tier 3).
 
 `remember` can be model-, user-, or harness-initiated. Harness-initiated:
-- **Idle reflection:** conversation idle ≥ 1h and no other LLM work running →
-  reflect on the conversation and gather salient memories.
-- **Profile assembly:** a reflection over all memories + the existing profile →
-  an updated profile (which appends a new system message).
+- **Curation** (§10, 2026-11-21): the growth-triggered `memory curation`
+  task — reviews the closed range of memories accumulated since the last
+  completed curation (STATEMENTS ONLY, no transcript), prunes / consolidates
+  via supersede, adds no new captures, and as its FINAL step updates the
+  profile KVs (the profile's sole model-side writer, `set_profile`).
+  Replaces the earlier idle-reflection idea (the timer-based pass was
+  REMOVED 2026-11-21).
 
 **Memory format** (standardized so similarity is checkable deterministically in
 code, then the model judges supersede / merge / keep):
@@ -521,7 +634,7 @@ facets over time.
     Handles synonyms.
   - **Deterministic blend** (confidence + recency + access frequency) on top.
 - Lean: FTS5 prefilter + embedding ranker, or embeddings-only; FTS5-only as the
-  zero-dependency fallback (open — see §16).
+  zero-dependency fallback (open — tracked in the design log).
 - The same embedding pipeline serves consolidation (candidate-finding).
 - **Scope:** `recall` also searches **conversation history (P3)** — messages are
   embedded + FTS5-indexed like memories, so the agent can search prior turns (which
@@ -693,27 +806,3 @@ gate) are the data-layer half. How it runs:
   uncertain); the user's surface is the tag vocabulary + per-persona allowed sets
   + a glanceable low-confidence review (P19) — never per-memory editing. New
   facets land `pending` until promoted.
-
-## 16. Open (runtime — tracked in the design log)
-
-These build **on** the data model above and are intentionally left to runtime
-implementation:
-
-- **Web access tools:** `web_browser` is backed EXCLUSIVELY by a user-installed
-  browser extension (sideload in v1; browser-store publishing a later revision)
-  and is unavailable if the extension isn't installed; it returns a clean,
-  bounded page model (deterministic-first, cheap-LLM extraction when it earns
-  its keep), never raw DOM. `web_search` / `web_fetch` are separate,
-  third-party-API (exa) tools — **deferred, not v1.**
-- Task scheduler mechanics (deterministic, FIFO, preemption) — the data-level
-  model is §10.
-- Request builder + streaming to the web UI (SSE vs. WebSocket).
-- User creation + auth (P8, P9) — needed to make "admin-only" concrete; defines
-  the initial server setup flow (per-model execution-slot counts are set at
-  setup).
-- Exact aux-model invocation protocol; per-main-model `ModelProfile` contents.
-- Audio segment duration; v1 retrieval shape (FTS5+embeddings vs. embeddings-only
-  vs. FTS5-only).
-- Server-level store: user registry in a small `server.db` vs. in `server.toml`.
-- Rework skeleton config loading: drop env vars, go config-file-driven
-  (`-config` flag to locate `server.toml`) + required `-port` arg.
