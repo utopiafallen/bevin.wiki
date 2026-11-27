@@ -356,7 +356,7 @@ thing from a memory (a single fact).
 - **Progressive disclosure:** (1) a cheap index (name + one-line description) is
   available to the model; (2) the model loads the full skill by ID when a task
   matches; (3) the skill lists its referenced memory IDs, loaded on demand via
-  recall.
+  search.
 - **Reflection preference:** when the agent discovers a new skill during idle
   reflection, it **prefers** saving it to a relevant *workspace* over
   user-global, keeping the global set minimal.
@@ -417,13 +417,13 @@ them.
 **Workspace search (routing):** each workspace's title + description +
 agent_notes are embedded (one vector per workspace — a small brute-force set in
 Go, like memories). The agent **searches** for relevant workspaces on demand (a
-tool, like recall), which keeps the default system prompt **trim** so
+tool, like search's memory leg), which keeps the default system prompt **trim** so
 conversation startup is fast. Workspaces are NOT always injected into the prompt.
 
 **Loading a workspace** into a conversation = (1) inject its `.skills/` index,
 (2) set the CWD for terminal / file ops to the workspace folder, (3) inject
 description + agent_notes as system message(s), (4) make its content searchable
-(recall over P13). The always-present context is just the minimal profile + the
+(search over P13). The always-present context is just the minimal profile + the
 user-global skill index. Within a conversation the user can query **any**
 workspace (search is conversation-wide, not limited to a loaded one).
 
@@ -612,10 +612,15 @@ compaction's cache invalidation (the KV proxy matches content prefixes, so
 the refresh is cache-neutral).
 
 Memory access is **tool-based**:
-- `recall(query)` — the model queries memory; the harness retrieves + returns
-  top-N.
+- Retrieval = the `search` tool's memory leg — the model queries memory (with
+  the hybrid blend below, optionally scoped to a conversation). The former
+  dedicated `recall(query)` tool was REMOVED 2026-11-27: it was search
+  restricted to memories, and the memory leg adopted its scoring (design log:
+  "RECALL FOLDED INTO SEARCH").
 - `remember(facet, statement, ...)` — store a fact; the harness does
   consolidation-on-write + provenance.
+- `forget(id)` — supersede without a replacement; the id comes from search's
+  memory results (they print `#id` for exactly this hand-off).
 - Trigger guidance + few-shots live in the model profile (tier 3).
 
 `remember` can be model-, user-, or harness-initiated. Harness-initiated:
@@ -639,7 +644,7 @@ code, then the model judges supersede / merge / keep):
 Facets are invented by the agent (no fixed taxonomy); curation merges synonym
 facets over time.
 
-**Retrieval** (how `recall` is "fuzzy"):
+**Retrieval** (how the memory search — search's memory leg — is "fuzzy"):
 - The natural-language query is **not** translated to a SQL predicate. SQL only
   loads candidates with a fixed query (`WHERE user=? AND status='active'`, +
   coarse facet). The fuzzy match runs **in Go, in memory**, over the loaded rows.
@@ -653,12 +658,14 @@ facets over time.
 - Lean: FTS5 prefilter + embedding ranker, or embeddings-only; FTS5-only as the
   zero-dependency fallback (open — tracked in the design log).
 - The same embedding pipeline serves consolidation (candidate-finding).
-- **Scope:** `recall` also searches **conversation history (P3)** — messages are
-  embedded + FTS5-indexed like memories, so the agent can search prior turns (which
-  may later be distilled into memories).
-- **Persona content gate:** `recall` results are post-filtered through the active
-  persona's allowed tags (strict inclusion, ≥1 tag, untagged = private) — the gate
-  is enforced at retrieval, not on the LLM (§15).
+- **Scope:** conversation scope restricts the memory leg's candidate set to
+  memories whose provenance touches that conversation (before scoring); the
+  CONVERSATION HISTORY itself (P3) is search's separate semantic leg
+  (Qdrant) — the two legs together cover what the old "recall also searches
+  conversation history" plan meant.
+- **Persona content gate:** memory search results are post-filtered through the
+  active persona's allowed tags (strict inclusion, ≥1 tag, untagged = private) —
+  the gate is enforced at retrieval, not on the LLM (§15).
 
 ---
 
@@ -691,15 +698,29 @@ facets over time.
     corpus).
 - **Search scoping (2026-11-27):** the user's Search page AND the agent's
   `search` tool fan one query across every source (conversations — semantic;
-  memories + profile — lexical; workspace file names/paths) with two optional
-  independent scopes: **conversation** (conversation hits are Qdrant
-  payload-filtered on `conversation_id`; memory hits are restricted to
-  memories whose provenance touches that conversation — P5's N:M → P3 link is
-  the filter's source, no new data) and **workspace** (file hits restricted
-  to that workspace). The profile is always searched whole (global context —
-  no conversation/workspace dimension). An unknown scope id → 404 (API) /
-  recoverable tool note (agent) BEFORE any source is queried. Design log:
-  "SEARCH SCOPING + AGENT SEARCH TOOL" (2026-11-27).
+  memories — the hybrid blend below; profile — lexical; workspace file
+  names/paths) with two optional independent scopes: **conversation**
+  (conversation hits are Qdrant payload-filtered on `conversation_id`; memory
+  hits are restricted to memories whose provenance touches that conversation —
+  P5's N:M → P3 link is the filter's source, no new data) and **workspace**
+  (file hits restricted to that workspace). The profile is always searched
+  whole (global context — no conversation/workspace dimension). An unknown
+  scope id → 404 (API) / recoverable tool note (agent) BEFORE any source is
+  queried. Design log: "SEARCH SCOPING + AGENT SEARCH TOOL" (2026-11-27).
+- **Memory leg = recall's blend (2026-11-27):** the `recall` tool was removed
+  — search's memory leg adopted its scoring verbatim: semantic mode scores
+  EVERY active memory 0.55·cosine + 0.20·confidence + 0.15·recency (30-day
+  half-life) + 0.10·FTS-hit bonus (the query embedded raw — memories are
+  stored raw, so the conversation leg's "task: search result" query vector
+  must not be reused); no embedder → lexical mode (FTS hits only,
+  0.5·confidence + 0.5·recency). The FTS cap (20) is the candidate budget,
+  never the final list size. Conversation scope restricts the candidate set
+  to the provenance set BEFORE scoring (UserStore.
+  ListActiveMemoriesInConversation). The tool prints `#id` per memory — the
+  id source for `forget` / `remember(supersede_id)`. Web search page rides
+  the same change (its memories section is now relevance-ordered, and with an
+  embedder configured surfaces semantic — not only keyword — matches).
+  Design log: "RECALL FOLDED INTO SEARCH" (2026-11-27).
 - **Verify (llama.cpp):** confirm the embedding endpoint produces the correct
   768-dim vector (mean-pooled + 512→768 projected) for both the text and the
   multimodal (mmproj) paths. Vision is well-supported; the **audio** path is the
