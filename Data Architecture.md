@@ -95,7 +95,10 @@ the embedder), and `ffmpeg` (media decode).
   execution-slot count (min 1), enabled/disabled. The server can aggregate
   multiple endpoint providers, each serving multiple models.
 - Aux perception models (vision / audio / video) + the embedder (the local
-  `llama-server`).
+  `llama-server`). Each aux model also carries an execution-slot count (min
+  1); an aux model that exactly matches a main model (same provider + base
+  URL + model id) reuses that main model's slot pool instead of owning one
+  (§10).
 - Sidecar endpoints: Qdrant host:port, `llama-server` host:port, `ffmpeg` path.
 - **Email notifications** (optional): a `[email]` section — the SMTP sender
   (host / port / username / password / from; STARTTLS) for the server to notify
@@ -300,7 +303,9 @@ subsumes the old "conversation" (a 1:1 is a 2-member room).
   `todo`** with a system-injected message naming the parent that is no longer
   done.
 - **Execution is per-model.** Each enabled main model owns a pool of execution
-  slots (min 1); a conversation / task runs in its **model's** pool. A
+  slots (min 1); a conversation / task runs in its **model's** pool. An aux
+  perception model's requests run in the pool of the main model it exactly
+  matches (shared — §10), else in its own derived pool (min 1 slot). A
   conversation always has exactly **one** active model. There is **no global
   cap** on total concurrent execution (the per-model sum is the only bound).
 - **Concurrency.** N parallel task loops + the user's foreground session write to
@@ -530,6 +535,18 @@ the child gated.
   owns a pool of execution slots (**min 1**); the admin sets the count per model.
   Which pool a unit of work uses is determined by **its model**. There is **no
   global cap** on total concurrent execution.
+- **Aux perception models are pool citizens too (2026-11-27).** Every aux model
+  carries an execution-slot count (**min 1**, same self-heal as the main models)
+  and its perception requests submit to a pool. An aux model that **exactly
+  matches** an existing main model — same provider + base URL + model id (the
+  API key is an auth detail, not identity) — reuses **that main model's pool**,
+  so its perception requests share that model's execution slots with its
+  conversations (the main model's slot count is the bound). An unmatched aux
+  model gets its **own** pool under a derived id (`aux-` + the model-id slug,
+  collision-suffixed). The pool id is a DERIVED relationship — recomputed at
+  every config validation, never persisted — so it tracks the live model set
+  (adding/removing an exact-matching main model pulls the aux in/out of the
+  shared pool, live, no restart).
 - **A conversation uses its active model's pool.** A task's model is the
   task model rule (2026-11-21): the explicit target when the task carries
   one, else ANY AVAILABLE main model — the **least-loaded** pool (busy +
@@ -585,9 +602,14 @@ Profile and memory are distinct:
   prompt.
 - **Memory (P5)** = the long tail; queried on demand.
 
-The system prompt is a message (role `system`). The request builder always uses
-the **latest** system message + latest summary + turns since. Profile / input
-changes **append** a new system message (no in-place mutation).
+The system prompt is a message (role `system`). The request builder always
+uses the system prompt + latest summary + turns since. The profile is **baked
+into the system prompt at conversation creation** and **re-baked at each
+compaction event** from the current P1 KVs (design log 2026-11-25) — the KVs
+remain supersede-only (never edited in place) and the prompt's core text is
+never rewritten; only the trailing profile section is refreshed, riding the
+compaction's cache invalidation (the KV proxy matches content prefixes, so
+the refresh is cache-neutral).
 
 Memory access is **tool-based**:
 - `recall(query)` — the model queries memory; the harness retrieves + returns
@@ -686,7 +708,10 @@ facets over time.
    asset: the harness sends the asset to the matching aux model and gets back
    TEXT (a description / transcription / summary) that the agent reasons over.
    Mapped by asset type; a lighter invocation protocol (not a full tier-3
-   profile). The user experiences "the agent can see / hear / watch."
+   profile). The user experiences "the agent can see / hear / watch." Each aux
+   model also has an execution-slot count (min 1) for its perception requests —
+   an exact match of a main model shares that model's slot pool with its
+   conversations, otherwise the aux owns a derived pool (§10).
 3. **Embedder** (embeddinggemma-2, local, always present) — retrieval vectors.
 
 **Model catalog (main models):** the admin configures the main models and the
