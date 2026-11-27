@@ -689,6 +689,17 @@ facets over time.
     (small, per-user). No vector DB.
   - Workspace content (P13) → **Qdrant** (the large chunked / multimodal
     corpus).
+- **Search scoping (2026-11-27):** the user's Search page AND the agent's
+  `search` tool fan one query across every source (conversations — semantic;
+  memories + profile — lexical; workspace file names/paths) with two optional
+  independent scopes: **conversation** (conversation hits are Qdrant
+  payload-filtered on `conversation_id`; memory hits are restricted to
+  memories whose provenance touches that conversation — P5's N:M → P3 link is
+  the filter's source, no new data) and **workspace** (file hits restricted
+  to that workspace). The profile is always searched whole (global context —
+  no conversation/workspace dimension). An unknown scope id → 404 (API) /
+  recoverable tool note (agent) BEFORE any source is queried. Design log:
+  "SEARCH SCOPING + AGENT SEARCH TOOL" (2026-11-27).
 - **Verify (llama.cpp):** confirm the embedding endpoint produces the correct
   768-dim vector (mean-pooled + 512→768 projected) for both the text and the
   multimodal (mmproj) paths. Vision is well-supported; the **audio** path is the
