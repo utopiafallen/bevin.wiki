@@ -612,11 +612,12 @@ compaction's cache invalidation (the KV proxy matches content prefixes, so
 the refresh is cache-neutral).
 
 Memory access is **tool-based**:
-- Retrieval = the `search` tool's memory leg — the model queries memory (with
-  the hybrid blend below, optionally scoped to a conversation). The former
-  dedicated `recall(query)` tool was REMOVED 2026-11-27: it was search
-  restricted to memories, and the memory leg adopted its scoring (design log:
-  "RECALL FOLDED INTO SEARCH").
+- Retrieval = the `user_data_search` tool's memory leg (renamed from
+  `search` 2026-11-27 — no more ambiguity with `web_search`) — the model
+  queries memory (with the hybrid blend below, optionally scoped to a
+  conversation). The former dedicated `recall(query)` tool was REMOVED the
+  same day: it was search restricted to memories, and the memory leg adopted
+  its scoring (design log: "RECALL FOLDED INTO SEARCH").
 - `remember(facet, statement, ...)` — store a fact; the harness does
   consolidation-on-write + provenance.
 - `forget(id)` — supersede without a replacement; the id comes from search's
@@ -697,9 +698,12 @@ facets over time.
   - Workspace content (P13) → **Qdrant** (the large chunked / multimodal
     corpus).
 - **Search scoping (2026-11-27):** the user's Search page AND the agent's
-  `search` tool fan one query across every source (conversations — semantic;
-  memories — the hybrid blend below; profile — lexical; workspace file
-  names/paths) with two optional independent scopes: **conversation**
+  `user_data_search` tool (renamed from `search` the same day, after the
+  recall fold — a bare `search` was too close to `web_search` and to an
+  imagined umbrella over web + data) fan one query across every source
+  (conversations — semantic; memories — the hybrid blend below; profile —
+  lexical; workspace file names/paths) with two optional independent scopes:
+  **conversation**
   (conversation hits are Qdrant payload-filtered on `conversation_id`; memory
   hits are restricted to memories whose provenance touches that conversation —
   P5's N:M → P3 link is the filter's source, no new data) and **workspace**
