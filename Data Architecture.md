@@ -40,7 +40,7 @@ architecture is built around:
 | `server.toml` | Tier-1 server settings (admin) | TOML | server |
 | `users/<handle>/agent.toml` | Tier-2 agent preferences | TOML | per-user |
 | Model profiles (C3) | Tier-3 harness tuning | Go code | per-model |
-| Server store (`server.db`) | User registry (S1) | SQLite | server |
+| Server store (`server.db`) | User registry (S1), tool quota counters (S2) | SQLite | server |
 | `users/<handle>/bevin.db` | All learned per-user state (P1–P13) | SQLite (+ FTS5) | per-user |
 | `users/<handle>/workspaces/<ws>/` | Workspace files (physical) | on-disk | per-user |
 | Qdrant (sidecar) | Workspace-content embeddings (P13) | vector DB | per-user (collection) |
@@ -70,6 +70,7 @@ The split, in one line each:
 <data dir>/
   server.toml                    # tier 1 (admin)
   server.db                      # server-level store: user registry (S1)
+                                 # + tool quota counters (S2)
   users/
     <handle>/
       bevin.db                   # per-user learned state (P1–P13) + FTS5
@@ -146,6 +147,16 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   provider's stable subject — store v3; the server is always its own IdP,
   the OAuth entry path is additive — design log). *1:1 → a per-user
   store; 1:N → that user's data.*
+- **S2 — Tool quota counter** (GEO GROUNDING, design log 2026-11-29):
+  per-(provider, SKU, period-key) call count for the geo tools'
+  fail-closed quota enforcement — read before each provider call
+  (the first call that would cross into a paid tier is refused, no
+  API call, no bill) and incremented after each successful one (e.g.
+  google / "geocoding" / "2026-12" → 412). Usage METADATA, never
+  provider content — the geo no-caching constraint applies to Maps
+  content, not counters. Periods vary per provider (google: calendar
+  month; ORS-style: day). Rate-based limits (nominatim's 1 req/s) are
+  in-memory token buckets, not rows here.
 
 **Per-user store** (`bevin.db`, one file per user):
 
