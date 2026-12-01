@@ -40,7 +40,7 @@ architecture is built around:
 | `server.toml` | Tier-1 server settings (admin) | TOML | server |
 | `users/<handle>/agent.toml` | Tier-2 agent preferences | TOML | per-user |
 | Model profiles (C3) | Tier-3 harness tuning | Go code | per-model |
-| Server store (`server.db`) | User registry (S1), tool quota counters (S2) | SQLite | server |
+| Server store (`server.db`) | User registry (S1), tool quota counters (S2), node registry (S3 — design, not yet implemented) | SQLite | server |
 | `users/<handle>/bevin.db` | All learned per-user state (P1–P13) | SQLite (+ FTS5) | per-user |
 | `users/<handle>/workspaces/<ws>/` | Workspace files (physical) | on-disk | per-user |
 | Qdrant (sidecar) | Workspace-content embeddings (P13) | vector DB | per-user (collection) |
@@ -71,6 +71,7 @@ The split, in one line each:
   server.toml                    # tier 1 (admin)
   server.db                      # server-level store: user registry (S1)
                                  # + tool quota counters (S2)
+                                 # + node registry (S3 — design, not yet implemented)
   users/
     <handle>/
       bevin.db                   # per-user learned state (P1–P13) + FTS5
@@ -157,6 +158,18 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   content, not counters. Periods vary per provider (google: calendar
   month; ORS-style: day). Rate-based limits (nominatim's 1 req/s) are
   in-memory token buckets, not rows here.
+- **S3 — Node registry** (BEVIN NODE, design log 2026-11-30; DESIGN —
+  not yet implemented): a paired bevin node — a machine of the user's
+  running `bevin-node` (the user's local devices: workstation, laptop,
+  rig). node id (globally unique), owner handle (1:N — a user pairs many
+  nodes; ONLY that user's agent drives them), display name (unique per
+  user), node public key (Ed25519 — mutual auth; the private key never
+  leaves the machine), capability mask (status / shortcuts / app /
+  screen / files), OS, last_seen, status. Pairing codes are in-memory
+  one-time (the OAuth-state pattern) — never persisted. Node-local state
+  (keypair, pinned server public key, shortcuts, connector list, file
+  allowlists, audit log, event-port token + descriptor) lives ON THE
+  MACHINE, not in the store.
 
 **Per-user store** (`bevin.db`, one file per user):
 
