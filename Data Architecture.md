@@ -75,6 +75,7 @@ The split, in one line each:
   users/
     <handle>/
       bevin.db                   # per-user learned state (P1–P13) + FTS5
+      attachments/               # conversation images (P20 — design, not yet implemented)
       agent.toml                 # tier 2 (per-user preferences)
       workspaces/
         <workspace>/
@@ -261,11 +262,24 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
   `persona_tool`).*
 - **P19 — Review item.** A glanceable, batched surfacing: a low-confidence tag
   or a new facet pending the user's promotion into a persona. *N:1 → user.*
+- **P20 — Attachment** (BEVIN NODE + image persistence, design log 2026-11-30;
+  DESIGN — not yet implemented): one image that appears in a conversation — a
+  user upload OR a device screenshot (node). message_id, ord (1..4 within the
+  message), name, mime_type, size, sha256, rel_path (the BYTES live on disk
+  under `users/<handle>/attachments/<conv-id>/` — the DB holds metadata, the
+  P12 pattern), source (upload / device), node (0..1 — the device that captured
+  a screenshot). Served by an authenticated per-user GET (ServeContent);
+  conversation delete removes the files. The model-facing wire is unchanged
+  (the "(N image(s) attached)" marker + image_analyze — the prompt-size rule
+  holds). Every image in a conversation is persisted: a conversation is
+  replayable, not just inspectable (user decision 2026-11-30). *N:1 → P3 (the
+  message it rides on).*
 
 **Numbering notes:** P4 (a separate summary entity) is folded into P3 as
 `role="summary"`. P8 lands later with auth. P10 has two scopes (user-global +
 workspace) — see §8. P14–P19 are the multi-party / persona entities (§15); P2
-subsumes the old "conversation" (a 1:1 is a 2-member room).
+subsumes the old "conversation" (a 1:1 is a 2-member room). P20 is the
+conversation-image entity (BEVIN NODE; design-only).
 
 ---
 
