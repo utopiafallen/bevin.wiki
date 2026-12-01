@@ -75,7 +75,7 @@ The split, in one line each:
   users/
     <handle>/
       bevin.db                   # per-user learned state (P1–P13) + FTS5
-      attachments/               # conversation images (P20 — design, not yet implemented)
+      attachments/  # conversation images (P20: user uploads + device screenshots when the node half ships)
       agent.toml                 # tier 2 (per-user preferences)
       workspaces/
         <workspace>/
@@ -263,23 +263,29 @@ touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
 - **P19 — Review item.** A glanceable, batched surfacing: a low-confidence tag
   or a new facet pending the user's promotion into a persona. *N:1 → user.*
 - **P20 — Attachment** (BEVIN NODE + image persistence, design log 2026-11-30;
-  DESIGN — not yet implemented): one image that appears in a conversation — a
-  user upload OR a device screenshot (node). message_id, ord (1..4 within the
-  message), name, mime_type, size, sha256, rel_path (the BYTES live on disk
-  under `users/<handle>/attachments/<conv-id>/` — the DB holds metadata, the
-  P12 pattern), source (upload / device), node (0..1 — the device that captured
-  a screenshot). Served by an authenticated per-user GET (ServeContent);
-  conversation delete removes the files. The model-facing wire is unchanged
-  (the "(N image(s) attached)" marker + image_analyze — the prompt-size rule
-  holds). Every image in a conversation is persisted: a conversation is
-  replayable, not just inspectable (user decision 2026-11-30). *N:1 → P3 (the
-  message it rides on).*
+  IMPLEMENTED 2026-11-30, migration v15): one attachment that rides a
+  conversation message — an image (user upload OR a device screenshot (node))
+  or a shared location. message_id, kind (image|location), ord (position within
+  the message — images 1..4, location 1), name, mime, size, sha256, rel_path,
+  payload (the kind-specific record JSON — for a location {lat, lon,
+  accuracy_m}, whose record IS the row: no disk file), source (upload / device),
+  node (0..1 — the device that captured a screenshot). For an image the BYTES
+  live on disk under `users/<handle>/attachments/<conv-id>/<seq>-<ord>.<ext>`
+  (seq = the user row's seq, ord = 1-based position, extension from the mime)
+  — the DB holds metadata (the P12 pattern). Served by an authenticated
+  per-user GET (`/api/conversations/{id}/attachments/{att}` — ServeContent; the
+  row is scoped to the requesting conversation); conversation delete removes the
+  files (best-effort — the Qdrant posture). The model-facing wire is unchanged
+  (the "(N image(s) attached)" / location marker + image_analyze — the
+  prompt-size rule holds). Every image in a conversation is persisted: a
+  conversation is replayable, not just inspectable (user decision 2026-11-30).
+  *N:1 → P3 (the message it rides on).*
 
 **Numbering notes:** P4 (a separate summary entity) is folded into P3 as
 `role="summary"`. P8 lands later with auth. P10 has two scopes (user-global +
 workspace) — see §8. P14–P19 are the multi-party / persona entities (§15); P2
 subsumes the old "conversation" (a 1:1 is a 2-member room). P20 is the
-conversation-image entity (BEVIN NODE; design-only).
+conversation attachment entity (image + shared location; shipped 2026-11-30).
 
 ---
 
