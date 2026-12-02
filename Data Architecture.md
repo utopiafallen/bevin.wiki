@@ -110,8 +110,8 @@ The UI never sees a field the API never exposes.
 **P3 — Message.** One message in a room.
 - id (INTEGER, autoincrement)
 - room (TEXT, FK → P2)
-- role (user / assistant / tool / summary)
-- content (TEXT, markdown)
+- role (user / assistant / tool / summary / browser_flow — displayable: user, assistant, summary, browser_flow)
+- content (TEXT, markdown; on a browser_flow row: the flow card's small JSON payload, text only — the served snapshot URL is API-injected, never stored)
 - reasoning (TEXT, raw — stripped from the wire; the UI shows it as a collapsible)
 - reasoning_signature (TEXT, opaque token — the provider's replay-verification of the reasoning block)
 - seq (INTEGER, append-only — the wire order; the context-rebuild cursor)
