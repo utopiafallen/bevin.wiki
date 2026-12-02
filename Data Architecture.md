@@ -190,13 +190,15 @@ The UI never sees a field the API never exposes.
 
 *Append-only; never updated or deleted.*
 
-**P10 — Skill.** A markdown file of how-to knowledge the agent curates (§8). User-global skills are rows (in bevin.db); workspace-local skills are files (.SKILLS/); harness skills are embedded in the binary.
+**P10 — Skill.** A repeatable PROCEDURE the agent curates (§8) — durable facts belong in memory (P4), not a skill. User-global skills are rows (in bevin.db); workspace-local skills are files (.SKILLS/); harness skills are embedded in the binary.
 - name (TEXT, PK; unique per user)
 - description (TEXT; one line — the search/listing surface)
 - content (TEXT, markdown — the full body; injected whole or not at all)
+- load_count (INTEGER — total successful loads; the unused heuristic's input)
+- last_loaded_at (TIMESTAMP; '' = never loaded)
 - created_at, updated_at (TIMESTAMP)
 
-*0..1 ← P4 (via the P10* binding). Discovered by skill_search; loaded into a room's active set (P2.skill_set) — never injected into the system prompt.*
+*0..1 ← P4 (via the P10* binding). Discovered by skill_search; loaded into a room's active set (P2.skill_set) — never injected into the system prompt. Load telemetry is per tier: this row (global), the .SKILLS file's fields (workspace), the user_state harness_skill_loads map (P24, harness).*
 
 **P10* — Skill–Memory Binding.** A skill can bind memories.
 - skill_name (TEXT, FK → P10.name)
@@ -375,7 +377,7 @@ The UI never sees a field the API never exposes.
 - key (TEXT, PK)
 - value (TEXT)
 
-Keys in use: onboarding_complete ("1"), onboarding_conversation (the seeded conversation id; '' = complete, conversation deleted), hidden_harness_skills (JSON array of the harness skill names the user hid — an offering choice, not an erasure).
+Keys in use: onboarding_complete ("1"), onboarding_conversation (the seeded conversation id; '' = complete, conversation deleted), hidden_harness_skills (JSON array of the harness skill names the user hid — an offering choice, not an erasure), harness_skill_loads (JSON map name → {count, last} — the harness tier's load telemetry), tool_surface (JSON array of the harness tool names this store last saw — the startup baseline), tool_surface_changed (the PENDING tool-surface diff {removed, added, at} — the skill-curation pass's stale-reference signal; deleted when that pass settles done).
 
 *0..1 per key per user.*
 
@@ -407,7 +409,7 @@ Keys in use: onboarding_complete ("1"), onboarding_conversation (the seeded conv
 - **Rooms.** A room's state is `active / idle / archived`. `idle` = the agent went quiet (no active task); `archived` = the user closed it. The room's purpose (the rolling one-liner) is updated by the summary nudge, not by the user.
 - **Messages.** Messages are append-only; a message's `seq` is its position in the room's context. Context is rebuilt from the frozen prefix (P2.frozen_system_prompt) + rolling suffix (recent messages).
 - **Memory.** Memory (P4) is the agent's long-term store of facts about the user. The memory tools write and delete; search recalls. The curation task is the only model-side writer: it distills, consolidates, and deduplicates (§11).
-- **Skills.** A skill is a markdown file of how-to knowledge the agent curates. Three layers: user-global (P10 rows, per-user, agent-created), workspace-local (a file under .SKILLS/, chat-created), harness (embedded in the binary, read-only, per-user hideable). A room's active set (P2.skill_set) decides what gets injected; the block is rebuilt from the identifiers on every request and sent as a transient user message — never part of the system prompt. A skill is injected whole or not at all (no progressive loading).
+- **Skills.** A skill is a repeatable PROCEDURE the agent curates — durable facts belong in memory (§11), not a skill. Three layers: user-global (P10 rows, per-user, agent-created), workspace-local (a JSON file under .SKILLS/, agent-created), harness (embedded in the binary, read-only, per-user hideable). Every successful load records telemetry for its tier (P10 columns / .SKILLS fields / user_state map); the unused heuristic (fewer than 5 loads, or none within 90 days) and the write gates (content ≤ 20,000 bytes on create/edit; a near-duplicate advisory on create) feed the recurring skill-curation pass (§10). A room's active set (P2.skill_set) decides what gets injected; the block is rebuilt from the identifiers on every request and sent as a transient user message — never part of the system prompt. A skill is injected whole or not at all (no progressive loading).
 - **Workspaces and files.** A workspace (P11) is a pointer to a directory; the file index (P12) is in the DB, the bytes on disk. File ops (read / write / list) are tier 2.
 - **Attachments.** Bytes on disk, metadata in the DB (P20, the P12 pattern). A conversation delete cascades to its attachments. The marker line in the user row's content is the model-facing form.
 - **KV cache.** Bevin manages the llama KV cache explicitly: it saves after every turn to the detected llama backend and records the holder (P2.kv_cache_backend). Model resolution prefers a provider on the holder, so the next call loads the cache and prefills only the delta. '' = no holder (new room, non-llama model, or cleared stale tracking).
@@ -415,13 +417,15 @@ Keys in use: onboarding_complete ("1"), onboarding_conversation (the seeded conv
 
 ## 8. Skills
 
-A skill is a markdown file of how-to knowledge the agent curates. Three layers, one discovery surface:
+A skill is a repeatable PROCEDURE (steps, commands, workflows, conventions) — durable FACTS about the user or the world belong in memory (P4), not a skill. Three layers, one discovery surface:
 
 - **User-global** — a row in bevin.db (P10), per-user. Created and edited by the agent only (skill_create / skill_edit); visible in the skill listing and in user_data_search (description + content); loadable into any room.
-- **Workspace-local** — a file at the workspace root (.SKILLS/<name>/SKILL.md), per-workspace. Loaded when the workspace is loaded; scoped to that workspace's context.
-- **Harness** — embedded in the binary, shipped with the build. Read-only: the agent can search and load but not create or edit. The user can hide one per user (P24.hidden_harness_skills) — an offering choice, not an erasure: search stops offering it; a skill already loaded into a room's active set stays loaded (the body is in the binary regardless).
+- **Workspace-local** — a JSON file at the workspace root (.SKILLS/<slug>.json — name, description, content, the load-telemetry fields), per-workspace. Loaded when the workspace is loaded; scoped to that workspace's context.
+- **Harness** — embedded in the binary, shipped with the build. Read-only: the agent can search and load but not create or edit. The user can hide one per user (P24.hidden_harness_skills) — an offering choice, not an erasure: search stops offering it; a skill already loaded into a room's active set stays loaded (the body is in the binary regardless). Load telemetry rides the per-user user_state harness_skill_loads map (P24) — the tier is release-atomic, so it has no store row.
 
 Injection: a room's active set (P2.skill_set, a JSON array of identifiers — "global:<name>", "ws:<workspace>:<name>", harness names) decides what the model sees. The skill block is REBUILT from the identifiers on every request (content re-read: rows from the store, workspace skills from the .SKILLS files, harness skills from the binary), so the loaded context survives a bevin restart — the identifiers are state, not a runtime handle. The block is a transient user message ahead of the new user message, never part of the system prompt. A skill is injected whole or not at all.
+
+Load telemetry: every successful skill_load records a load for the skill's tier — the P10 columns (global), the .SKILLS file's fields (workspace), the user_state harness_skill_loads map (harness); a reload counts. The unused heuristic (fewer than 5 total loads, never loaded, or no load within 90 days — named tunables) flags skills for the skill-curation pass (§10). Write gates (create + edit): content ≤ 20,000 bytes, a structured refusal over the cap; a near-duplicate (Jaccard ≥ 0.5 over lowercased name+description tokens) is surfaced as an ADVISORY in the create result, never refused — the curation pass performs the merge.
 
 Tools: skill_search (find by description), skill_load (add to the active set), skill_unload (remove from the active set), skill_create (agent-created: global or workspace-local; never harness), skill_edit (replaces the body — read-then-rewrite; the harness tier refuses), skill_delete (bevin-written only; a memory-bound skill hard-deletes its memories too), set_workspace (load/switch the workspace; the workspace-local skill availability follows the pointer).
 
@@ -443,7 +447,7 @@ A job (P21) = schedule (interval | at) + trigger (a Starlark hook — optional; 
 
 - a job's task action (per fire; P22.task_id links the run to the task)
 - the interactive_exec background fold — a long-running command the agent started in the foreground folds into an at-job that runs it to completion
-- the curation built-in (a system job)
+- the curation built-ins (system jobs — memory curation, skill curation)
 
 State: todo → in-progress → done | blocked | canceled. `blocked` = a dependency (P6*) or the scheduler is full.
 
@@ -452,7 +456,9 @@ State: todo → in-progress → done | blocked | canceled. `blocked` = a depende
 - Task conversations are not in the chat list (the chat list shows user-initiated rooms only) but are in global search; the transcript opens as a modal in the conversation view.
 - The scheduler serves foreground conversations first; the tier-2 task queue yields cooperatively to an interactive turn.
 - A task's model (P6.model) is an explicit target; NULL = any available main model, resolved at dispatch — the origin never implies a model.
-- **Curation.** The curation task (the built-in system job) is the only model-side writer to memory (P4): it distills, consolidates, and deduplicates. Each pass runs on a CLOSED range of memory ids (P6.memory_start / memory_end, fixed at spawn); the watermark is the max memory_end of DONE curation tasks; parallel growth mid-run waits for the next pass.
+- **Curation (built-in #1 — memory).** The curation task is the only model-side writer to memory (P4): it distills, consolidates, and deduplicates. Each pass runs on a CLOSED range of memory ids (P6.memory_start / memory_end, fixed at spawn); the watermark is the max memory_end of DONE curation tasks; parallel growth mid-run waits for the next pass.
+- **Skill curation (built-in #2 — the skill store).** A 1-minute system job whose hook re-checks three triggers: a user skill changed since the last DONE pass (the fire-time max updated_at over the P10 rows + the .SKILLS files, carried in P6.memory_end — memory_start is always 0, there is no per-skill id range; the harness tier is excluded, it is release-atomic), a pending tool-surface diff (below), or the 30-day periodic cadence. The watermark is the same title-scoped mechanism (blocked/canceled passes do not advance it — the next tick re-fires). The pass enforces the taxonomy (durable facts → memory), consolidates near-duplicates, trims over-cap content, repairs stale references to changed harness tools, and flags/handles unused skills — never deleting without a stated reason.
+- **Tool-surface diff.** The startup/first-open sync (per user store) compares the persisted user_state tool_surface (the build's sorted tool names) against the current registry: unset records the baseline; changed writes the PENDING tool_surface_changed diff {removed, added, at} and moves the stored surface forward. The skill-curation hook fires while a diff is pending (the pass's context carries the removed/added lists + the full current tool surface); the diff is CONSUMED when the pass settles done — a blocked/canceled pass leaves it, so the next tick re-fires.
 - **at-jobs.** One-shot: consumed on first evaluation, whatever the fire/skip/error outcome.
 
 ## 11. Memory Model
