@@ -34,13 +34,13 @@ Three storage components:
   - agent messages (P23), user state (P24), push subscriptions (P25)
   - cron jobs (P21), cron runs (P22)
   - attachments (P20)
-- **Vector index (Qdrant sidecar)** — a sidecar process (one per server, the same class as the llama sidecar) holding per-user collections of embedded conversation messages. It is the *searchable* representation, not the source of truth: the per-user SQLite store holds the authoritative ordered transcript and carries no vectors and does no similarity math. Best-effort: an embedding or upsert failure is logged and the turn proceeds (chat never breaks on an index outage); a search against a missing or empty collection returns no hits.
+- **Vector index (Qdrant sidecar)** — a sidecar process (one per server, the same class as the llama sidecar) holding per-user collections of embedded conversation messages and workspace document chunks. It is the *searchable* representation, not the source of truth: the per-user SQLite store holds the authoritative ordered transcript and the file rows, carries no vectors, and does no similarity math. Best-effort: an embedding or upsert failure is logged and the turn proceeds (chat never breaks on an index outage); a search against a missing or empty collection returns no hits.
 - **Node registry (S3 — DESIGN — not implemented)** — planned: one row per connected device, in server.db.
 
 The split, one line each:
 
 - SQLite holds everything queryable in SQL — the per-user store is the user's entire portable data (no exceptions), the server store is the user directory and server-level state.
-- Qdrant (the per-user vector index) holds the searchable representation of conversation history — embedded points, not the source of truth.
+- Qdrant (the per-user vector index) holds the searchable representation of conversation history and workspace documents — embedded points, not the source of truth.
 - Workspace files (P12) live on disk under the workspace path, not in the DB — the DB row is a pointer + hash + size.
 - The KV cache (llama.cpp slot cache) lives on disk next to the user data, keyed by conversation id; bevin tracks which backend holds each conversation's cache (P2.kv_cache_backend) and saves it after every turn.
 - The node registry (S3) is the only user-data exception that lives in server.db: the cross-user device table a per-user DB structurally cannot hold (DESIGN — not implemented).
@@ -60,7 +60,7 @@ data/
 - `users/<handle>/` — the user's entire data directory, the unit of export/import/delete (a fresh user = an empty directory).
 - The workspace is **not** under this tree — it lives wherever the user pointed (P11.path); the DB row is the pointer.
 - A `.SKILLS/` directory at the workspace root holds workspace-local skills (§8).
-- The user's Qdrant collection lives in the sidecar's own storage, not in the user's tree — the points mirror the P3 transcript; they are not a second copy of it.
+- The user's Qdrant collection lives in the sidecar's own storage, not in the user's tree — the points mirror the P3 transcript and the workspace doc chunks (P12); they are not a second copy of either.
 
 ## 4. Access Control Model
 
@@ -206,26 +206,32 @@ The UI never sees a field the API never exposes.
 
 *Hard-deleting a memory-bound skill (skill_delete) takes the memory with it (P4 pattern). Soft-delete = remove the skill row, keep the memory.*
 
-**P11 — Workspace.** A pointer to a directory the user designated (in bevin.db).
+**P11 — Workspace.** A pointer to a directory (in bevin.db). Created by the user (the workspace tools with a folder of their choosing) or by the agent (a new body of knowledge with no matching workspace) — the SAME table, the SAME location: an agent-created workspace is not special or marked; provenance is per-FILE (P12.source), not per-workspace.
 - id (TEXT, PK)
-- path (TEXT, absolute — must be under the user's volume)
-- name (TEXT; display name)
+- title (TEXT; display name)
 - description (TEXT; one line — the search/listing surface)
+- agent_notes (TEXT)
+- folder_path (TEXT — must be under the user's volume)
+- size (INTEGER), status (TEXT; the list's visibility state)
 - created_at (TIMESTAMP)
+- embedding (BLOB — title+description when set)
 
-*0..1 → P12 (file index). Loaded into rooms by P2.workspace_id.*
+*1:N → P12 (one row per file). Loaded into rooms by P2.workspace_id.*
 
 **P12 — Workspace File.** A file inside a workspace (in bevin.db; bytes on disk at P11.path).
 - workspace_id (TEXT, FK → P11)
-- path (TEXT; relative inside the workspace)
 - name (TEXT; file name — the primary search key)
+- path (TEXT; relative inside the workspace)
 - size (INTEGER, bytes)
 - sha256 (TEXT; content hash — change detection)
-- mtime (TIMESTAMP)
-- created_at (TIMESTAMP)
-- ingested (BOOLEAN — whether the file's content is indexed into the search corpus)
+- mtime (TIMESTAMP; the content's last modification, tracked for the ingest drift sweep)
+- created_at (TIMESTAMP; the row's creation)
+- source (TEXT — agent / user; the file's PROVENANCE, frozen for the file's lifetime at the first write: a file the user later edits stays agent-created and stays curatable)
+- kind (TEXT; doc / other — the doc rows are the ingest + curation corpus)
+- ingested (BOOLEAN — whether the file's content is chunked into the vector index)
+- last_curated_at (TIMESTAMP; the doc-curation pass's 4-week re-arm stamp; '' = never curated)
 
-*N:1 → P11.*
+*N:1 → P11. Agent-created docs (source = agent, kind = doc) are chunked into the vector index and recalled through search (§12); the doc-curation pass (built-in #3, §10) is scoped to them — user docs never enter it.*
 
 **S1 — User.** A user account (in server.db).
 - handle (TEXT, PK, URL-safe)
@@ -377,7 +383,7 @@ The UI never sees a field the API never exposes.
 - key (TEXT, PK)
 - value (TEXT)
 
-Keys in use: onboarding_complete ("1"), onboarding_conversation (the seeded conversation id; '' = complete, conversation deleted), hidden_harness_skills (JSON array of the harness skill names the user hid — an offering choice, not an erasure), harness_skill_loads (JSON map name → {count, last} — the harness tier's load telemetry), tool_surface (JSON array of the harness tool names this store last saw — the startup baseline), tool_surface_changed (the PENDING tool-surface diff {removed, added, at} — the skill-curation pass's stale-reference signal; deleted when that pass settles done).
+Keys in use: onboarding_complete ("1"), onboarding_conversation (the seeded conversation id; '' = complete, conversation deleted), hidden_harness_skills (JSON array of the harness skill names the user hid — an offering choice, not an erasure), harness_skill_loads (JSON map name → {count, last} — the harness tier's load telemetry), tool_surface (JSON array of the harness tool names this store last saw — the startup baseline), tool_surface_changed (the PENDING tool-surface diff {removed, added, at} — the skill-curation pass's stale-reference signal; deleted when that pass settles done), doc_curation_work_set (JSON array of {workspace_id, path} — the doc-curation pass's fire-time working set; stashed when the pass fires, consumed when it settles done, so a blocked/canceled pass's list survives for the retry).
 
 *0..1 per key per user.*
 
@@ -410,7 +416,9 @@ Keys in use: onboarding_complete ("1"), onboarding_conversation (the seeded conv
 - **Messages.** Messages are append-only; a message's `seq` is its position in the room's context. Context is rebuilt from the frozen prefix (P2.frozen_system_prompt) + rolling suffix (recent messages).
 - **Memory.** Memory (P4) is the agent's long-term store of facts about the user. The memory tools write and delete; search recalls. The curation task is the only model-side writer: it distills, consolidates, and deduplicates (§11).
 - **Skills.** A skill is a repeatable PROCEDURE the agent curates — durable facts belong in memory (§11), not a skill. Three layers: user-global (P10 rows, per-user, agent-created), workspace-local (a JSON file under .SKILLS/, agent-created), harness (embedded in the binary, read-only, per-user hideable). Every successful load records telemetry for its tier (P10 columns / .SKILLS fields / user_state map); the unused heuristic (fewer than 5 loads, or none within 90 days) and the write gates (content ≤ 20,000 bytes on create/edit; a near-duplicate advisory on create) feed the recurring skill-curation pass (§10). A room's active set (P2.skill_set) decides what gets injected; the block is rebuilt from the identifiers on every request and sent as a transient user message — never part of the system prompt. A skill is injected whole or not at all (no progressive loading).
-- **Workspaces and files.** A workspace (P11) is a pointer to a directory; the file index (P12) is in the DB, the bytes on disk. File ops (read / write / list) are tier 2.
+- **Knowledge classes.** Three classes, three formats, three locations, three curation loops: **memory** (P4 rows) = durable facts about the USER (loop: the memory-curation pass, built-in #1); **skills** (P10 rows / .SKILLS files / harness) = repeatable PROCEDURES (loop: the skill-curation pass, built-in #2); **documentation** (plain markdown files in workspaces, P12 kind = doc) = domain and context knowledge (loop: the doc-curation pass, built-in #3). Documentation is RETRIEVED, never injected: its content is chunked into the vector index and recalled through search on demand — zero per-turn cost. The agent creates a new workspace when no matching one exists; agent-created workspaces live exactly where user-created ones do (the same table, the same location, no origin marker) — provenance is per-file (P12.source, frozen at first write), which is also what scopes doc curation to agent docs.
+- **Relevance nudge.** At every turn start, BEFORE the turn runs, the harness pre-searches the user's raw latest message across the knowledge surfaces (memories, other conversations' turns, doc chunks). Anything above the per-leg threshold (a named tunable, 0.67) is announced — delta-only, never re-nudged — as a hint in the turn-start checkin row: the source, a snippet, the score, and the query that was run, so the agent can re-search differently. It is a HINT, not an injection: the turn proceeds with or without it, and a search failure is a missed hint, never a failed turn. Placement is the existing tail-appended checkin message (prefix-cache safe), never a head-anchored block.
+- **Workspaces and files.** A workspace (P11) is a pointer to a directory; the file index (P12) is in the DB, the bytes on disk. File ops (read / write / list) are tier 2. Doc files the agent writes are ingested into the vector index immediately (§9); a periodic drift sweep reconciles what the user changed on disk.
 - **Attachments.** Bytes on disk, metadata in the DB (P20, the P12 pattern). A conversation delete cascades to its attachments. The marker line in the user row's content is the model-facing form.
 - **KV cache.** Bevin manages the llama KV cache explicitly: it saves after every turn to the detected llama backend and records the holder (P2.kv_cache_backend). Model resolution prefers a provider on the holder, so the next call loads the cache and prefills only the delta. '' = no holder (new room, non-llama model, or cleared stale tracking).
 - **Jobs and tasks.** A job (P21) is the user-facing concept; a task (P6) is its execution substrate — one task, its own room. Jobs are created and edited by the agent's cron tools (or the user through chat); the board has no create form. Tasks are spawned only by the engine (a job's task action, the interactive_exec background fold, the curation built-in) — there is no user/agent task-creation tool. Skip-while-running: a due job whose previous run is still active advances next_due_at a full period — a job never queues behind itself. An `at` job is one-shot: consumed on its first evaluation, whatever the fire/skip/error outcome.
@@ -431,11 +439,13 @@ Tools: skill_search (find by description), skill_load (add to the active set), s
 
 ## 9. Workspaces and Files
 
-A workspace is a pointer to a directory. The DB holds the index (P12: name, path, size, sha256, mtime, ingested); the bytes are on disk at P11.path.
+A workspace is a pointer to a directory. The DB holds the index (P12: name, path, size, sha256, source, kind, mtime, ingested, last_curated_at); the bytes are on disk at P11.path. Workspaces are created by the user or by the agent (a new body of work with no matching workspace) — the same table, the same location, no origin marker; file provenance (P12.source) is frozen per file at its first write.
 
 - **Tier 1 (user-scoped).** The path must be under the user's volume; path traversal is refused. The user's total data is capped by the per-user disk cap (DiskMonitor): above the cap the state is frozen — agent file writes are refused and the user is told to clean up; user uploads keep the cap.
 - **Tier 2 (agent-initiated).** File writes (create / edit / delete) require the user's consent.
-- **Indexing for search.** Files are indexed by name/path; the semantic workspace-file corpus is a later design (512-dim MRL storage, where point size matters at scale). OCR of scanned documents is planned.
+- **Ingestion.** Doc files (P12 kind = doc) are chunked — up to 8,192 tokens per chunk (the embedding model's window), with seams at markdown heading boundaries and a bounded overlap — and embedded into the user's Qdrant collection alongside the conversation messages. A chunk's point id is a deterministic hash of (workspace, path, content hash), so re-chunking a changed file REPLACES its old points exactly (delete-by-filter on workspace + path, then upsert). Ingestion fires on the agent's write path (immediate, after the file lands) and on a periodic drift sweep (a named cadence): the sweep compares disk hashes against the P12 rows — a file the user added or changed on the host is adopted and re-ingested, a deleted file's points are removed.
+- **Search.** The doc corpus is one leg of user_data_search (§12): semantic over the chunk embeddings, narrowed by the workspace scope; hits carry the workspace, path, chunk label, snippet, and score. The separate WORKSPACES leg matches the query against every workspace's title + description (lexical containment + semantic), which is how the agent finds — or decides to create — the workspace a new body of knowledge belongs in.
+- **Curation.** The doc-curation pass (built-in #3, §10) maintains the corpus: near-duplicate elimination, cross-reference consistency, and trimming — it never re-verifies a doc's claims against the world (a full staleness update would cost re-investigating every fact per pass). Scope: agent-created docs only (source = agent — user docs never enter), modified more than 2 weeks ago, not curated within 4 weeks; newest first, capped at 20 files per pass. The pass's DONE settle stamps every fire-time file last_curated_at, re-arming the 4-week window for the whole set.
 
 ## 10. Jobs and Tasks
 
@@ -447,7 +457,7 @@ A job (P21) = schedule (interval | at) + trigger (a Starlark hook — optional; 
 
 - a job's task action (per fire; P22.task_id links the run to the task)
 - the interactive_exec background fold — a long-running command the agent started in the foreground folds into an at-job that runs it to completion
-- the curation built-ins (system jobs — memory curation, skill curation)
+- the curation built-ins (system jobs — memory curation, skill curation, doc curation)
 
 State: todo → in-progress → done | blocked | canceled. `blocked` = a dependency (P6*) or the scheduler is full.
 
@@ -458,6 +468,7 @@ State: todo → in-progress → done | blocked | canceled. `blocked` = a depende
 - A task's model (P6.model) is an explicit target; NULL = any available main model, resolved at dispatch — the origin never implies a model.
 - **Curation (built-in #1 — memory).** The curation task is the only model-side writer to memory (P4): it distills, consolidates, and deduplicates. Each pass runs on a CLOSED range of memory ids (P6.memory_start / memory_end, fixed at spawn); the watermark is the max memory_end of DONE curation tasks; parallel growth mid-run waits for the next pass.
 - **Skill curation (built-in #2 — the skill store).** A 1-minute system job whose hook re-checks three triggers: a user skill changed since the last DONE pass (the fire-time max updated_at over the P10 rows + the .SKILLS files, carried in P6.memory_end — memory_start is always 0, there is no per-skill id range; the harness tier is excluded, it is release-atomic), a pending tool-surface diff (below), or the 30-day periodic cadence. The watermark is the same title-scoped mechanism (blocked/canceled passes do not advance it — the next tick re-fires). The pass enforces the taxonomy (durable facts → memory), consolidates near-duplicates, trims over-cap content, repairs stale references to changed harness tools, and flags/handles unused skills — never deleting without a stated reason.
+- **Doc curation (built-in #3 — the workspace documents).** A 1-minute system job whose hook re-checks the working set: agent-created docs (P12 source = agent — user docs never enter the pass; provenance is frozen for the file's lifetime), modified more than 2 weeks ago (a doc being actively worked on gets a fresh window) and never curated or last curated more than 4 weeks ago; newest first, capped at 20 files per pass (the cap bounds a pass over an accumulated corpus; the rest rolls forward pass by pass). On fire, the engine stashes the fire-time working set in user_state (P24.doc_curation_work_set — the audit context is size-capped, the stash is not) and spawns the pass with the rendered file list. The pass's scope is narrow: near-duplicate elimination (fold + delete the redundant), cross-reference consistency (fix broken/stale references between listed docs), and trimming (condense within-doc redundancy) — a full staleness re-verification is explicitly out of scope (it would cost re-investigating every claim per pass). The DONE settle stamps every fire-time file last_curated_at and consumes the stash (re-arming the 4-week window for the whole set); a blocked/canceled pass leaves the stash, and the next tick re-fires over a fresh working set that overwrites it.
 - **Tool-surface diff.** The startup/first-open sync (per user store) compares the persisted user_state tool_surface (the build's sorted tool names) against the current registry: unset records the baseline; changed writes the PENDING tool_surface_changed diff {removed, added, at} and moves the stored surface forward. The skill-curation hook fires while a diff is pending (the pass's context carries the removed/added lists + the full current tool surface); the diff is CONSUMED when the pass settles done — a blocked/canceled pass leaves it, so the next tick re-fires.
 - **at-jobs.** One-shot: consumed on first evaluation, whatever the fire/skip/error outcome.
 
@@ -467,7 +478,7 @@ State: todo → in-progress → done | blocked | canceled. `blocked` = a depende
 - **Recall.** The recall path is folded into the search tool (user_data_search): a hybrid of semantic + exact + provenance, with the memory id (#N) on each result — the id forget and supersede need.
 - **Semantic + exact.** The memory leg blends the embedding (the local llama-server embedder, the same one that indexes conversations) with exact matching and the provenance link.
 - **Idle curation.** The curation task is the only model-side writer: distill, consolidate, deduplicate. Closed range + watermark as in §10 — the watermark is the max memory_end of DONE curation tasks, and each pass gets a closed range fixed at spawn.
-- **The only cross-conversation surface.** Memory (P4) is the only cross-conversation knowledge surface; the P1 profile is the user's own key/value facts, separate.
+- **The knowledge-class split.** Memory (P4) is the durable-facts-about-the-USER class; repeatable procedures are skills (§8); domain and context knowledge is workspace documentation (P12, §9) — retrieved on demand, never injected. The P1 profile is the user's own key/value facts, separate.
 - **Plain rows.** Memory is stored as plain rows in bevin.db (P4) — no hidden fields in the schema; the content is the only truth.
 
 ## 12. Search
@@ -477,7 +488,8 @@ One tool, user_data_search — bevin's own surface over the user's data, mirrori
 - **Conversation history — semantic.** The transcript is embedded (the local llama-server's /v1/embeddings endpoint, the one setup derives) into the user's Qdrant collection. The index stores the embedder's FULL native output (768-dim), and the collection dimension is learned from the first embedding, so a different-dim embedder later works without code changes. Best-effort: an index failure never breaks the turn; a missing/empty collection returns no hits. A hit's snippet (240 chars) is for recognition + context, not a copy — the model opens the conversation for the full text.
 - **Memory — the recall hybrid.** Semantic + exact + provenance; results carry the memory id (#N).
 - **Profile — lexical, always searched whole.** It is the user's global context — no conversation or workspace dimension.
-- **Workspace files — by name/path.** The semantic file corpus is a later design (512-dim MRL).
+- **Workspace files — content, semantic.** The doc corpus (§9): the chunk embeddings in the user's Qdrant collection. A hit carries the workspace, the path, the chunk label, a snippet, and the score. The workspace scope narrows the leg.
+- **Workspaces — title + description, hybrid.** Lexical containment (every query word appears in the workspace's title or description) plus the semantic score of the raw query against the workspace's title+description (embedded on the fly — a handful of rows, the leg runs on an EXPLICIT search, never per turn): above the floor (a named tunable, 0.50 — deliberately below the nudge's 0.67, which gates an unsolicited hint) OR lexically contained qualifies; ordered by score (the lexical flag breaks score ties, the title is the deterministic final key). This is the leg that lets the agent find — or decide to create — the workspace a new body of knowledge belongs in.
 
 Scopes narrow the sources that have that dimension: `conversation` (a room id) restricts the conversation and memory results; `workspace` (a workspace id) restricts the file results. Per-source limit: default 10, max 25. All failures are results back to the model, like the memory tools.
 
