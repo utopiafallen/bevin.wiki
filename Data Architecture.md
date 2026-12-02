@@ -93,7 +93,7 @@ The UI never sees a field the API never exposes.
 - id (TEXT, PK, UUID)
 - title (TEXT; auto-generated from the first message, editable)
 - created_at, last_activity_at (TIMESTAMP)
-- state (active / idle / archived)
+- state (TEXT — the legacy lifecycle column; the app writes only the default 'active')
 - frozen_system_prompt (TEXT) — compaction: the frozen prefix; the rolling suffix is rebuilt from the recent messages
 - prompt_input_versions (JSON) — input-fingerprint versions for the staleness check
 - purpose (TEXT), topic (TEXT), purpose_updated_at (TIMESTAMP) — the rolling self-reported purpose: the one-line "what is this conversation doing" the roster shows its siblings
@@ -103,6 +103,7 @@ The UI never sees a field the API never exposes.
 - workspace_id (TEXT) — the workspace (P11) loaded into the room; '' = none. Loading IS the pointer: its derived effects are workspace-local skill availability and the default scope of file search
 - skill_set (TEXT, JSON array) — the room's ACTIVE SKILL SET: identifiers of the loaded skills ("global:<name>" / "ws:<workspace>:<name>" / harness names); '' = none. Internal: owned by the agent's skill tools and the workspace-pointer change path, never the UI
 - kv_cache_backend (TEXT) — the base URL of the llama backend that holds this room's KV cache file (cache_conv_<id>.bin); '' = no holder (new room, non-llama model, or cleared stale tracking)
+- archived_at (TIMESTAMP) — the chat list's archive stamp (null = active): archiving is visibility only, the room stays openable and sendable from the archived section, restore clears the stamp, and only a delete destroys the room
 
 *1:N → P3 (in seq order); 1:N → P7 (via P3); 1:N → P20 (via P3); 0..1 → P11 (loaded workspace); 0..1 ← P6 (owning task).*
 
