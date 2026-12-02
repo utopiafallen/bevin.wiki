@@ -1,908 +1,479 @@
-# bevin — Data Architecture
+# Bevin — Data Architecture
 
-**Reference for the data layer.** This is the authoritative statement of what
-entities exist, their fields, their relationships, and the data-level
-invariants. It is the consistent reference for implementing the runtime (server,
-request builder, agent loop, scheduler, retrieval) — those mechanics live in the
-code, not here. The unstructured design log holds the decision history and
-rationale; this page is the distilled, structured result.
+> This is the authoritative statement of what exists: the entities, their fields,
+> their relationships, and the data-level invariants. It describes the current
+> architecture — when it changes, the page changes with it.
 
----
+## 1. Goals and Principles
 
-## 1. Goals & principles
+- **Data-first** — the model ("the brain") is swappable. No model-specific state in the schema.
+- **Portable by default** — a user's entire data directory = exportable to another instance. No external service is required to start.
+- **Server-side by default** — data does not leave the server unless the user explicitly enables web search (query text goes to the external API) or connects an external model (prompt + response go to the provider).
+- **Local-first, self-contained** — a single Go binary. The SQLite database is on local disk. No build step.
+- **Small, typed, queryable** — each entity is a row with a few meaningful columns. Relationships are explicit. No blobs.
+- **One conversation = one room** — a 1:1 chat and a group conversation are the same entity (P2, Room), differing only in membership.
 
-bevin is a general-purpose personal assistant agent: a single Go binary
-providing a web UI and an agent harness over **external** OpenAI-compatible
-models. Each user's accumulated/learned state is local to that user. The data
-architecture is built around:
+## 2. Storage Model
 
-- **Single binary, no runtime dependency.** The agent binary embeds no inference
-  engine and no database server. It needs only its config + data dir, plus local
-  sidecars pulled at setup (§13).
-- **SQLite for learned state.** All accumulated / learned per-user state lives in
-  SQLite (pure-Go driver, no cgo).
-- **Config files for deliberate settings.** Things the admin / user deliberately
-  own live in TOML config files — never environment variables (one discoverable
-  file per tier).
-- **Physical folders for workspace content.** Workspace files are real files on
-  disk; only their metadata lives in the DB, and their embeddings in Qdrant.
-- **Per-user isolation.** One SQLite file per user, so user A's learned data
-  physically cannot appear in user B's prompts.
-- **Supersession over deletion.** Derived state (memories, profile) is
-  superseded, not deleted — history / audit survive and rollback is possible.
+Three storage components:
 
----
+- **Server store (server.db)** — one file, admin-only:
+  - user directory (S1 users)
+  - local IdP password hashes (P8 credentials, argon2id)
+  - auth sessions (P8 sessions)
+  - agent-mail identities (S4)
+  - tool quota counters (S2)
+- **Per-user store (bevin.db)** — one file per user under `users/<handle>/bevin.db`; the unit of export/import/delete:
+  - rooms (conversations) (P2), messages (P3, + FTS5 index)
+  - memories (P4), memory provenance (P5)
+  - tasks (P6, the execution substrate of jobs), task dependencies (P6*)
+  - tool calls (P7), audit events (P9)
+  - user-global skills (P10)
+  - workspaces (P11), workspace files (P12)
+  - profile (P1)
+  - agent messages (P23), user state (P24), push subscriptions (P25)
+  - cron jobs (P21), cron runs (P22)
+  - attachments (P20)
+- **Vector index (Qdrant sidecar)** — a sidecar process (one per server, the same class as the llama sidecar) holding per-user collections of embedded conversation messages. It is the *searchable* representation, not the source of truth: the per-user SQLite store holds the authoritative ordered transcript and carries no vectors and does no similarity math. Best-effort: an embedding or upsert failure is logged and the turn proceeds (chat never breaks on an index outage); a search against a missing or empty collection returns no hits.
+- **Node registry (S3 — DESIGN — not implemented)** — planned: one row per connected device, in server.db.
 
-## 2. Storage model — what goes where
+The split, one line each:
 
-| Store | Holds | Format | Scope |
-|---|---|---|---|
-| `server.toml` | Tier-1 server settings (admin) | TOML | server |
-| `users/<handle>/agent.toml` | Tier-2 agent preferences | TOML | per-user |
-| Model profiles (C3) | Tier-3 harness tuning | Go code | per-model |
-| Server store (`server.db`) | User registry (S1), tool quota counters (S2), node registry (S3 — design, not yet implemented) | SQLite | server |
-| `users/<handle>/bevin.db` | All learned per-user state (P1–P13) | SQLite (+ FTS5) | per-user |
-| `users/<handle>/workspaces/<ws>/` | Workspace files (physical) | on-disk | per-user |
-| Qdrant (sidecar) | Workspace-content embeddings (P13) | vector DB | per-user (collection) |
+- SQLite holds everything queryable in SQL — the per-user store is the user's entire portable data (no exceptions), the server store is the user directory and server-level state.
+- Qdrant (the per-user vector index) holds the searchable representation of conversation history — embedded points, not the source of truth.
+- Workspace files (P12) live on disk under the workspace path, not in the DB — the DB row is a pointer + hash + size.
+- The KV cache (llama.cpp slot cache) lives on disk next to the user data, keyed by conversation id; bevin tracks which backend holds each conversation's cache (P2.kv_cache_backend) and saves it after every turn.
+- The node registry (S3) is the only user-data exception that lives in server.db: the cross-user device table a per-user DB structurally cannot hold (DESIGN — not implemented).
 
-The split, in one line each:
-
-- **SQLite** = accumulated / learned state — conversations, messages, memories,
-  skills, tasks, workspace metadata. Single file, transactional, inspectable.
-- **TOML** = deliberate settings the admin / user owns. No env-var
-  configuration.
-- **On-disk folders** = workspace content (the actual files). The DB holds
-  metadata (P12); Qdrant holds embeddings (P13).
-- **Qdrant** = the large chunked / multimodal workspace-content corpus.
-  (Memories / profile / the workspace-index are small → brute-force in Go, no
-  vector DB.)
-- **Config files are versioned.** `server.toml` carries a top-level `version`
-  key (the schema version). On load, a config older than the running build is
-  migrated in place (one numbered step per schema change); a config newer than
-  the build is refused (the operator must upgrade). The setup wizard writes the
-  current version.
-
----
-
-## 3. Per-user data layout
+## 3. Per-User Data Layout
 
 ```
-<data dir>/
-  server.toml                    # tier 1 (admin)
-  server.db                      # server-level store: user registry (S1)
-                                 # + tool quota counters (S2)
-                                 # + node registry (S3 — design, not yet implemented)
+data/
   users/
     <handle>/
-      bevin.db                   # per-user learned state (P1–P13) + FTS5
-      attachments/  # conversation images (P20: user uploads + device screenshots when the node half ships)
-      agent.toml                 # tier 2 (per-user preferences)
-      workspaces/
-        <workspace>/
-          <files & subfolders>   # physical workspace content (P12)
-          .skills/               # workspace-scoped skills (auto-created)
-          .dni/                  # do-not-ingest (auto-created)
+      bevin.db           # P1–P7, P9–P12, P20–P25 (all per-user data)
+      kv-cache/          # llama.cpp per-conversation KV cache files (cache_conv_<id>.bin)
+      attachments/       # P20 image bytes: <conv-id>/<seq>-<ord>.<ext>
+      agent.toml         # (later) the agent's own config surface
 ```
 
-Local sidecars pulled at setup (§13): Qdrant, llama.cpp (`llama-server`, runs
-the embedder), and `ffmpeg` (media decode).
+- `users/<handle>/` — the user's entire data directory, the unit of export/import/delete (a fresh user = an empty directory).
+- The workspace is **not** under this tree — it lives wherever the user pointed (P11.path); the DB row is the pointer.
+- A `.SKILLS/` directory at the workspace root holds workspace-local skills (§8).
+- The user's Qdrant collection lives in the sidecar's own storage, not in the user's tree — the points mirror the P3 transcript; they are not a second copy of it.
 
----
+## 4. Access Control Model
 
-## 4. Settings (three tiers)
+The UI never sees a field the API never exposes.
 
-**Tier 1 — Server settings** (`server.toml`, admin-only):
-- Data dir, auth, logging.
-- **Model catalog** (see §13): the enabled main models + aux models + embedder.
-  Per main model: user-facing name, choice metadata (1–10 scales), max context,
-  execution-slot count (min 1), enabled/disabled. The server can aggregate
-  multiple endpoint providers, each serving multiple models.
-- Aux perception models (vision / audio / video) + the embedder (the local
-  `llama-server`). Each aux model also carries an execution-slot count (min
-  1); an aux model that exactly matches a main model (same provider + base
-  URL + model id) reuses that main model's slot pool instead of owning one
-  (§10).
-- Sidecar endpoints: Qdrant host:port, `llama-server` host:port, `ffmpeg` path.
-- **Email notifications** (optional): a `[email]` section — the SMTP sender
-  (host / port / username / password / from; STARTTLS) for the server to notify
-  users + the admin (design log: "Email notifications").
-- **Tool settings** (optional): a `[tools]` section (v1: `[tools.web_search]`)
-  — `enabled` (off by default; off = the tool is not offered to the model at
-  all — the agent searches via web_browser search-engine tabs instead),
-  `provider` (v1: "exa"; the build's provider registry is the single source of
-  truth for validation, the admin UI's select, and runtime resolution — adding
-  a search provider = one new `websearch.Provider` implementation + registry
-  entry, the tool itself stays provider-agnostic), `api_key` (secret; the
-  admin API never returns it — only `has_api_key` — and a blank key on save
-  keeps the stored one).
-- `max_workspace_size` (global cap on how large a workspace may be).
+- **Tier 0 — per-user volume.** The per-user workspace lives on its own volume (later; onboarding picks it). Bevin does not auto-create it — the user creates the volume and bevin binds to it. (No schema yet; a design constraint.)
+- **Tier 1 — user-scoped (default on).**
+  - Workspace path — must be under the user's volume; path traversal is refused.
+  - Per-user disk cap — the user's total data is capped by the disk monitor (DiskMonitor). Above the cap the user's state is *frozen*: agent file writes are refused and the user is told to clean up; user uploads keep the cap.
+  - Web search — off by default; admin turns it on (per user); when on, query text goes to the external API.
+- **Tier 2 — agent-initiated (per-user opt-in, per-action).**
+  - memory, skill, workspace creation (file writes on the user's volume)
+  - PTY / long-running commands
+  - network tools (web fetch, etc.)
+  - The tier-2 task queue runs under the scheduler; foreground conversations are always served first, and the scheduler yields cooperatively to an interactive turn.
+- **Notifications.** Web push (PWA). One subscription row per device (P25) — the subscription *is* the gate: there is no separate "notifications on" flag, and a device leaves by removing its row.
+- **Agent-to-agent.** One-way, queued; delivered at the recipient's next user turn (P23). No auto-wake, no cross-user, no loop.
+- **Agent mail.** The user's agent-mail identity (S4) is their mailbox: sends are gated on user confirmation, and the receive poll wakes the owning conversation.
+- **Model access.** The user picks a model per conversation (P2.active_model_id); admins control the available set (later).
 
-**Tier 2 — Agent settings** (`users/<handle>/agent.toml`, per-user):
-- User-facing *preferences* only: tone / verbosity, enabled tools,
-  memory / privacy policy, conversation defaults, user-profile basics (name,
-  timezone, language), and the user's default main model.
-- Kept deliberately minimal — bevin abstracts away LLM / agent complexity.
+## 5. Entity Reference
 
-**Tier 3 — Model / harness tuning** (Go code, internal):
-- Prompt framing, tool-calling protocol, context-window management, output
-  parsing / repair, sampling defaults.
-- Encapsulated in a `ModelProfile` selected by the active main-model name.
-- The user never touches these.
+**P1 — Profile.** Per-user key/value profile (in bevin.db). Written by the agent (update_profile); read on every turn (injected into the system prompt).
+- key (TEXT, PK)
+- value (TEXT)
 
-The boundary that matters: the user picks *preferences* and a *model*; they never
-touch raw model knobs (those are tier 1 = deployment or tier 3 = internal).
+*0..1 per key per user. The user's own facts, separate from memory (P4).*
 
----
+**P2 — Room.** The single representation of a conversation (a 1:1 is a 2-member room; multi-party rooms are P14–P19, DESIGN — not implemented).
+- id (TEXT, PK, UUID)
+- title (TEXT; auto-generated from the first message, editable)
+- created_at, last_activity_at (TIMESTAMP)
+- state (active / idle / archived)
+- frozen_system_prompt (TEXT) — compaction: the frozen prefix; the rolling suffix is rebuilt from the recent messages
+- prompt_input_versions (JSON) — input-fingerprint versions for the staleness check
+- purpose (TEXT), topic (TEXT), purpose_updated_at (TIMESTAMP) — the rolling self-reported purpose: the one-line "what is this conversation doing" the roster shows its siblings
+- active_model_id (TEXT) — the model this room uses (null = global default)
+- reasoning_effort (TEXT) — per-room reasoning effort (null = global)
+- owner_task_id (TEXT) — the task (P6) that owns this room; null = a user conversation
+- workspace_id (TEXT) — the workspace (P11) loaded into the room; '' = none. Loading IS the pointer: its derived effects are workspace-local skill availability and the default scope of file search
+- skill_set (TEXT, JSON array) — the room's ACTIVE SKILL SET: identifiers of the loaded skills ("global:<name>" / "ws:<workspace>:<name>" / harness names); '' = none. Internal: owned by the agent's skill tools and the workspace-pointer change path, never the UI
+- kv_cache_backend (TEXT) — the base URL of the llama backend that holds this room's KV cache file (cache_conv_<id>.bin); '' = no holder (new room, non-llama model, or cleared stale tracking)
 
-## 5. Entity reference
+*1:N → P3 (in seq order); 1:N → P7 (via P3); 1:N → P20 (via P3); 0..1 → P11 (loaded workspace); 0..1 ← P6 (owning task).*
 
-**Config (not relational state):**
-- **C1 — `server.toml`** (admin): see Tier 1, §4.
-- **C2 — `agent.toml`** (per-user): see Tier 2, §4.
-- **C3 — Model profile** (Go code): per-main-model harness behavior (tier 3).
+**P3 — Message.** One message in a room.
+- id (INTEGER, autoincrement)
+- room (TEXT, FK → P2)
+- role (user / assistant / tool / summary)
+- content (TEXT, markdown)
+- reasoning (TEXT, raw — stripped from the wire; the UI shows it as a collapsible)
+- reasoning_signature (TEXT, opaque token — the provider's replay-verification of the reasoning block)
+- seq (INTEGER, append-only — the wire order; the context-rebuild cursor)
+- compacted_from (INTEGER), compacted_to (INTEGER) — token count before/after compaction; the role=summary row IS the compaction event (0/0 = none recorded)
+- model_id (TEXT; the model that produced this message)
+- time (TIMESTAMP)
 
-**Server-level store:**
-- **S1 — User account:** handle, display_name, created, status, **email**
-  (the notification address; self-service + admin-set — see §4),
-  **idp + idp_subject** (sign-in origin: empty = an internal password
-  account, "oauth" = auto-provisioned from an external IdP, keyed by that
-  provider's stable subject — store v3; the server is always its own IdP,
-  the OAuth entry path is additive — design log). *1:1 → a per-user
-  store; 1:N → that user's data.*
-- **S2 — Tool quota counter** (GEO GROUNDING, design log 2026-11-29):
-  per-(provider, SKU, period-key) call count for the geo tools'
-  fail-closed quota enforcement — read before each provider call
-  (the first call that would cross into a paid tier is refused, no
-  API call, no bill) and incremented after each successful one (e.g.
-  google / "geocoding" / "2026-12" → 412). Usage METADATA, never
-  provider content — the geo no-caching constraint applies to Maps
-  content, not counters. Periods vary per provider (google: calendar
-  month; ORS-style: day). Rate-based limits (nominatim's 1 req/s) are
-  in-memory token buckets, not rows here.
-- **S3 — Node registry** (BEVIN NODE, design log 2026-11-30; DESIGN —
-  not yet implemented): a paired bevin node — a machine of the user's
-  running `bevin-node` (the user's local devices: workstation, laptop,
-  rig). node id (globally unique), owner handle (1:N — a user pairs many
-  nodes; ONLY that user's agent drives them), display name (unique per
-  user), node public key (Ed25519 — mutual auth; the private key never
-  leaves the machine), capability mask (status / shortcuts / app /
-  screen / files), OS, last_seen, status. Pairing codes are in-memory
-  one-time (the OAuth-state pattern) — never persisted. Node-local state
-  (keypair, pinned server public key, shortcuts, connector list, file
-  allowlists, audit log, event-port token + descriptor) lives ON THE
-  MACHINE, not in the store.
+*N:1 → P2 (in seq order); 1:N → P7; 1:N → P20 (in ord order).*
 
-**Per-user store** (`bevin.db`, one file per user):
+**P4 — Memory.** A natural-language fact the agent maintains for the user.
+- id (INTEGER, autoincrement)
+- content (TEXT, natural language — the only truth; no hidden fields)
+- created_at, updated_at (TIMESTAMP)
 
-- **P1 — User profile.** C2 basics + P5 learned facts + profile KVs (key /
-  value / source / updated_at — distilled, durable notes; the curation task
-  is the sole model-side writer, via the `set_profile` tool — the profile
-  page shows the facts (active memories) and the profile KVs side by side).
-  A *view*, not a single entity.
-- **P2 — Room** — the single representation of a conversation. title, created,
-  last_activity, active/idle state, `frozen_system_prompt` (text),
-  prompt_input_versions (staleness check), **active_model_id** (1 — the room's
-  current model; changeable mid-conversation, which changes the ModelProfile and
-  which per-model slot pool its scheduling uses; holds the **resolved** concrete
-  model id — the user picks by display name, the room resolves it
-  many-to-one/availability-based; §13). A 1:1 chat is a **2-member room wearing
-  the default/full persona** (the core, P14, `is_full`) — there is no separate
-  "conversation" entity; a task (P6) can start 1:1 and add collaborators later.
-  **Multi-party:** N:M → P16 (room_member) → user (S1) / agent-wearing-a-persona;
-  the room's active persona (0..1 → P14) gates content + tools for its turns
-  (§15). owner_task_id (0..1; null = a general room) links it to an owning task.
-  *1:N → P3 (ordered by seq); 0..1 ← P6 (the task that owns it).*
-- **P3 — Message.** role (`user` / `assistant` / `tool` / `summary`), content,
-  seq, time. **The atomic unit of truth; full history is retained** (raw turns +
-  compaction summaries as `role="summary"`). **Embedded + FTS5-indexed —
-  conversation history is searchable** (retrieval covers prior turns, not just
-  memories; see §11).
-  *N:1 → P2; 1:N → P7; N:M → P5 (provenance).*
-- **P5 — Memory.** facet, statement (canonical free text; indexed + embedded),
-  subject (optional normalized entity), confidence, **tags** (≤3, → P15),
-  provenance (which room(s) it was learned in — multi-party), timestamps,
-  status (active / superseded), embedding.
-  *N:1 → user; N:M → P3 (provenance link table); N:M → P15 (tags — the persona
-  content-gate handle, §11/§15); 1:0..1 superseded / superseded-by.*
-- **P6 — Task.** title, description, state (`todo` / `in-progress` / `done` /
-  `blocked` / `canceled` — canceled = abandoned before it completed; terminal,
-  code-only in v1, the column is unconstrained TEXT), created, updated,
-  conversation_id (0..1 — created at dispatch, with the resolved model; a
-  `todo` task may not have one yet), **origin_conversation_id** (0..1 → P2,
-  the conversation the task was created from — its completion summary posts
-  there, the audit trail; never implies a model), **model** (0..1 explicit
-  model target, nullable — schema v5), **memory_start / memory_end** (the
-  curation task's closed range of memory ids, fixed at spawn, nullable on
-  non-curation tasks — schema v5), **depends_on** (0..N parent task ids — a
-  strictly directed acyclic graph). Task model rule: the explicit target when
-  set (at creation, or via the column while the task is `todo`), else ANY
-  AVAILABLE main model — the least-loaded pool, resolved at dispatch.
-  *1:1 → P2 (its owned conversation); 0..1 → P2 (origin conversation, the
-  completion-summary destination); N:1 → user; 0..N → parent P6 (depends_on).*
-- **P7 — Tool call.** tool, args, result, time, success.
-  *N:1 → P3 (the assistant message that issued it).*
-- **P8 — Auth session.** (Later, with auth.)
-- **P9 — Audit event.** Per-user; plus a thin server-level admin log.
-  *N:1 → user.*
-- **P10 — Skill.** name, description (one line), content (durable grouped
-  knowledge + repeatable workflow), referenced memory IDs.
-  *N:1 → user (global scope) or a workspace; 1:N → P5 (references by ID).*
-  See §8.
-- **P11 — Workspace.** title, description, agent_notes (hidden, agent-written,
-  ≤1000 chars — "when to use this workspace"), created, size, status,
-  folder_path.
-  *N:1 → user; 1:N → P12; 1:N → P13.* See §9.
-- **P12 — Workspace file.** name, relative_path (subfolder within the
-  workspace), mime, size, hash, added_time, source (user / agent), kind (text
-  doc / binary asset).
-  *N:1 → P11; 1:N → P13.*
-- **P13 — Workspace chunk / asset.** kind (text span / image / audio segment /
-  video chunk), offset/range (text) or the segment (media), embedding (512-dim
-  MRL). *N:1 → P12; stored in Qdrant.*
+*1:1 → P5. Written by the memory tools; recalled by search. The curation task is the only model-side writer (§11).*
 
-**Multi-party & personas (added 2026-11-11):**
+**P5 — Memory Provenance.** Which conversation(s) a memory came from.
+- memory_id (INTEGER, FK → P4)
+- conversation_id (TEXT, FK → P2)
+- created_at (TIMESTAMP)
 
-- **P14 — Persona.** A *version of the user* the agent can present in a context:
-  voice + a **content ceiling** (the set of allowed P15 tags) + a **tool
-  allowlist** (P18) + posture + assumed_trust + `is_full`. The **core** is just
-  the default persona with `is_full=1` (all tools + all tags, fields locked in
-  the UI) — there is **no separate core/agent entity**; bevin is the medium, and
-  the persona is the user's, expressed through it. *N:1 → user.*
-- **P15 — Tag.** A content facet of a memory (the sensitivity). A shared
-  vocabulary; each persona allows a subset (content gate, §11). New tags land
-  `pending` (in no persona) until the user promotes them. *N:M → P5 (memory
-  tags); N:M → P14 (persona allowed-tags, via `persona_tag`).*
-- **P16 — Room member.** Who is in a room: a user (S1) or an agent wearing a
-  persona (P14). *N:1 → P2 (room); N:1 → persona (P14) for agents.*
-- **P17 — Room trust.** Per-(user, room) live trust level (0..1) — a soft,
-  behavioral dial (posture + notify-to-switch); it never auto-moves hard
-  boundaries (content ceiling, tool allowlist). *N:1 → P2 (room).*
-- **P18 — Tool.** A named capability; a persona's allowlist references tools by
-  id. Deterministic gate at call time. *N:M → P14 (persona allowlist, via
-  `persona_tool`).*
-- **P19 — Review item.** A glanceable, batched surfacing: a low-confidence tag
-  or a new facet pending the user's promotion into a persona. *N:1 → user.*
-- **P20 — Attachment** (BEVIN NODE + image persistence, design log 2026-11-30;
-  IMPLEMENTED 2026-11-30, migration v15): one attachment that rides a
-  conversation message — an image (user upload OR a device screenshot (node))
-  or a shared location. message_id, kind (image|location), ord (position within
-  the message — images 1..4, location 1), name, mime, size, sha256, rel_path,
-  payload (the kind-specific record JSON — for a location {lat, lon,
-  accuracy_m}, whose record IS the row: no disk file), source (upload / device),
-  node (0..1 — the device that captured a screenshot). For an image the BYTES
-  live on disk under `users/<handle>/attachments/<conv-id>/<seq>-<ord>.<ext>`
-  (seq = the user row's seq, ord = 1-based position, extension from the mime)
-  — the DB holds metadata (the P12 pattern). Served by an authenticated
-  per-user GET (`/api/conversations/{id}/attachments/{att}` — ServeContent; the
-  row is scoped to the requesting conversation); conversation delete removes the
-  files (best-effort — the Qdrant posture). The model-facing wire is unchanged
-  (the "(N image(s) attached)" / location marker + image_analyze — the
-  prompt-size rule holds). Every image in a conversation is persisted: a
-  conversation is replayable, not just inspectable (user decision 2026-11-30).
-  *N:1 → P3 (the message it rides on).*
+*One row per contributing conversation.*
 
-**Numbering notes:** P4 (a separate summary entity) is folded into P3 as
-`role="summary"`. P8 lands later with auth. P10 has two scopes (user-global +
-workspace) — see §8. P14–P19 are the multi-party / persona entities (§15); P2
-subsumes the old "conversation" (a 1:1 is a 2-member room). P20 is the
-conversation attachment entity (image + shared location; shipped 2026-11-30).
+**P6 — Task.** The execution substrate under a job (§10): one unit of background work with its own conversation.
+- id (TEXT, PK)
+- title (TEXT)
+- description (TEXT; the task spec)
+- state (todo / in-progress / done / blocked / canceled)
+- owner (user / system — always set explicitly; the board shows user-owned tasks only; every current task is system)
+- created_at, updated_at (TIMESTAMP)
+- conversation_id (TEXT) — the task's own conversation (P2.owner_task_id points back)
+- origin_conversation_id (TEXT, nullable) — the conversation the task was created from; its completion summary is posted there (the audit trail); NULL = a harness task (the summary stays in the task's own conversation)
+- model (TEXT, nullable) — an explicit model target; NULL = any available main model, resolved at dispatch; the origin never implies one
+- memory_start (INTEGER, nullable), memory_end (INTEGER, nullable) — the curation task's CLOSED range of memory ids (fixed at spawn; NULL on non-curation tasks)
 
----
+*1:1 → P2 (owned room); 0..1 → P2 (origin room); N:N → P6 (via P6*).*
 
-## 6. Relationships & cardinality (summary)
+**P6* — Task Dependency.** A task blocked on another task.
+- task_id (TEXT, FK → P6)
+- depends_on_task_id (TEXT, FK → P6)
+- created_at (TIMESTAMP)
 
-- user (S1) **1:1** → per-user store (`bevin.db`).
-- user **1:N** → conversations (P2), memories (P5), global skills (P10),
-  workspaces (P11), tasks (P6).
-- room (P2) **1:N** → messages (P3, ordered by `seq`) — the room **is** the
-  conversation (a 1:1 is a 2-member room).
-- message (P3) **1:N** → tool calls (P7); **N:M** → memories (P5) via a
-  provenance link table.
-- memory (P5) **1:0..1** → a superseded memory / a superseded-by memory.
-- task (P6) **1:1** → its owned conversation (P2). Other conversations may
-  *reference* a task by id (no required FK).
-- task (P6) **N:M** ↔ parent task (P6) via `depends_on` — a strictly **directed
-  acyclic** graph (no cycles); a task runs only when all its parents are `done`.
-- workspace (P11) **1:N** → files (P12) **1:N** → chunks (P13).
-- skill (P10) **1:N** → memories (P5), by ID reference.
-- profile (P1) = view over C2 (basics) + P5 (learned facts).
-- **No task ↔ workspace link** — tasks span multiple workspaces; workspace
-  context is a room-level concern.
-- room (P2) **N:M** → user (S1) via P16 (room_member); a 1:1 is a 2-member room.
-- room (P2) **0..1** → active persona (P14); the active persona gates content +
-  tools for the room's turns (§15).
-- user **1:N** → persona (P14); persona **N:M** → tag (P15) via `persona_tag`;
-  persona **N:M** → tool (P18) via `persona_tool`.
-- room (P2) **1:N** → room trust (P17); a persona's `is_full=1` = the core (all
-  tools + all tags; fields locked in the UI).
+**P7 — Tool Call.** One tool invocation, two-phase: the row exists when the call is issued and settles when the tool returns.
+- id (INTEGER, autoincrement)
+- message_id (INTEGER, FK → P3; the assistant message that made the call)
+- tool (TEXT; tool name)
+- args (JSON)
+- result (TEXT; the tool's output)
+- success (BOOLEAN)
+- created_at (TIMESTAMP)
 
----
+*N:1 → P3.*
 
-## 7. Data invariants & key rules
+**P8 — Credential.** The local IdP password hash (in server.db).
+- handle (TEXT, PK, FK → S1)
+- hash (TEXT; argon2id)
+- created_at (TIMESTAMP)
 
-- **Messages are the atomic source of truth.** Everything derived (memories,
-  profile) points back via provenance. Full history (raw turns + compaction
-  summaries) is retained. **Messages are embedded + FTS5-indexed — conversation
-  history is searchable, not just memories.**
-- **The system prompt is frozen at conversation start** and stored on the
-  conversation (`frozen_system_prompt`). Staleness (inputs changed since the
-  freeze) is a derived state, surfaced in the UI; the frozen prompt is always
-  inspectable.
-- **Request builder** assembles each model call as: frozen system prompt +
-  latest context summary + raw turns since that summary. Compaction summaries
-  are chained (each new one folds in the previous); the builder uses the latest.
-- **Memory stays bounded.** Retrieval injects only a top-K set (K is a tier-3
-  param); the store is kept bounded by consolidation-on-write (merge / supersede)
-  plus a periodic curation pass. Facets are the handle for both retrieval and
-  caps.
-- **Supersession, not deletion.** Memories and profile updates are superseded,
-  not deleted — history / audit survive.
-- **In-flight work is not crash-recovered.** Slot assignments and running state
-  are in-memory; on restart, in-progress tasks resume from their durable
-  conversation history.
-- **Task dependency gate.** The task dependency graph is strictly directed and
-  acyclic (a cycle-forming edge is rejected at write time). A task is eligible
-  to run only when **all** its `depends_on` parents are `done`. If a parent
-  leaves `done` while a child is executing, the child is **forced back to
-  `todo`** with a system-injected message naming the parent that is no longer
-  done.
-- **Execution is per-model.** Each enabled main model owns a pool of execution
-  slots (min 1); a conversation / task runs in its **model's** pool. An aux
-  perception model's requests run in the pool of the main model it exactly
-  matches (shared — §10), else in its own derived pool (min 1 slot). A
-  conversation always has exactly **one** active model. There is **no global
-  cap** on total concurrent execution (the per-model sum is the only bound).
-- **Concurrency.** N parallel task loops + the user's foreground session write to
-  the same per-user SQLite → **WAL mode + short transactions + per-connection
-  pragmas + IMMEDIATE write transactions.** The per-connection settings
-  (journal_mode WAL, foreign_keys, synchronous NORMAL, **busy_timeout 10 s**)
-  live in the DSN so every pooled connection gets them (a one-shot Exec after
-  Open only reaches the first connection the pool hands out). All write
-  transactions BEGIN IMMEDIATE: a deferred tx that reads first and then
-  upgrades to a writer fails with SQLITE_LOCKED while another connection is
-  writing — an error busy_timeout does not retry. Plain reads are autocommit
-  and pay nothing for the write lock.
-- **No global knowledge base.** There is no server-wide shared memory store; each
-  user's memory is private to their store.
-- **Agent-as-medium tenet.** No table where the agent's own self / goals / mood /
-  relationship-with-you can live — everything is user-owned; the only "learned
-  preferences" are learned *about* the user.
-- **Content gate (strict inclusion, fail-closed).** A memory is recallable under
-  the active persona only if its tag set is a **subset** of the persona's allowed
-  tags, has **≥1 tag**, and **untagged = private**.
-- **Tool gate.** Deterministic at call time against the active persona's allowlist
-  (P18).
-- **Persona-as-state.** A mid-thread persona switch replaces the system prompt
-  (identity is state); the transcript is immutable; the tool allowlist updates for
-  future turns.
-- **Trust is soft-only.** Per-room trust (P17) feeds posture + notify-to-switch;
-  it **never** auto-moves hard boundaries (content ceiling, tool allowlist).
-- **Default-safe curation.** New tags land `pending` (in no persona) until the
-  user promotes them.
+*0..1 per user; the server is the IdP (no external auth).*
 
----
+**P8 — Session.** A server auth session (in server.db).
+- session_id (TEXT, PK, opaque)
+- handle (TEXT, FK → S1)
+- token_hash (TEXT; never plaintext)
+- created_at, expires_at, last_seen (TIMESTAMP)
+
+*1:N ← S1 (one user has many devices/sessions).*
+
+**P9 — Audit Event.** Append-only audit record (in bevin.db).
+- id (INTEGER, autoincrement)
+- handle (TEXT, FK → S1)
+- category (TEXT; auth / settings / data / admin / …)
+- action (TEXT)
+- details (JSON)
+- created_at (TIMESTAMP)
+
+*Append-only; never updated or deleted.*
+
+**P10 — Skill.** A markdown file of how-to knowledge the agent curates (§8). User-global skills are rows (in bevin.db); workspace-local skills are files (.SKILLS/); harness skills are embedded in the binary.
+- name (TEXT, PK; unique per user)
+- description (TEXT; one line — the search/listing surface)
+- content (TEXT, markdown — the full body; injected whole or not at all)
+- created_at, updated_at (TIMESTAMP)
+
+*0..1 ← P4 (via the P10* binding). Discovered by skill_search; loaded into a room's active set (P2.skill_set) — never injected into the system prompt.*
+
+**P10* — Skill–Memory Binding.** A skill can bind memories.
+- skill_name (TEXT, FK → P10.name)
+- memory_id (INTEGER, FK → P4)
+
+*Hard-deleting a memory-bound skill (skill_delete) takes the memory with it (P4 pattern). Soft-delete = remove the skill row, keep the memory.*
+
+**P11 — Workspace.** A pointer to a directory the user designated (in bevin.db).
+- id (TEXT, PK)
+- path (TEXT, absolute — must be under the user's volume)
+- name (TEXT; display name)
+- description (TEXT; one line — the search/listing surface)
+- created_at (TIMESTAMP)
+
+*0..1 → P12 (file index). Loaded into rooms by P2.workspace_id.*
+
+**P12 — Workspace File.** A file inside a workspace (in bevin.db; bytes on disk at P11.path).
+- workspace_id (TEXT, FK → P11)
+- path (TEXT; relative inside the workspace)
+- name (TEXT; file name — the primary search key)
+- size (INTEGER, bytes)
+- sha256 (TEXT; content hash — change detection)
+- mtime (TIMESTAMP)
+- created_at (TIMESTAMP)
+- ingested (BOOLEAN — whether the file's content is indexed into the search corpus)
+
+*N:1 → P11.*
+
+**S1 — User.** A user account (in server.db).
+- handle (TEXT, PK, URL-safe)
+- name (TEXT; display name)
+- created_at, last_active_at (TIMESTAMP)
+- onboarding_complete (BOOLEAN)
+- onboarding_conversation_id (TEXT — the seeded "Meet Bevin" conversation)
+
+*1:1 → per-user store (bevin.db); 1:N → P8 (sessions); 0..1 → S4 (agent-mail identity).*
+
+**S2 — Tool Quota.** Call counters behind the fail-closed paid-tier boundary (in server.db). METADATA-ONLY: call counts, never provider content.
+- tool (TEXT)
+- window_start (TIMESTAMP)
+- count (INTEGER)
+- reset_at (TIMESTAMP)
+
+*One row per (tool, window).*
+
+**S3 — Node (DESIGN — not implemented).** A connected device (in server.db).
+- id (TEXT, PK)
+- handle (TEXT, FK → S1)
+- pubkey (TEXT — the device's public key; the node registry is the device identity)
+- last_seen (TIMESTAMP)
+- created_at (TIMESTAMP)
+
+*1:N ← S1.*
+
+**S4 — Agent-Mail Identity.** The user's agent-mailbox credential + registry datum (in server.db, not the per-user DB: it is a credential and a registry datum, and the reconciler/admin UI walks ALL users without opening each user's DB).
+- handle (TEXT, PK, FK → S1)
+- address (TEXT, unique — the mailbox address)
+- display_name (TEXT)
+- smtp_pass (TEXT), imap_pass (TEXT)
+- created_at (TIMESTAMP)
+- last_mail_at (TIMESTAMP)
+- last_error (TEXT — non-empty = broken-but-known; the reconciler retries it every pass)
+
+*0..1 per user.*
+
+**P14 — Room Member (DESIGN — not implemented).**
+- room_id (TEXT, FK → P2)
+- member_id (TEXT — a user handle or an agent id)
+- role (owner / admin / member)
+- joined_at (TIMESTAMP)
+
+*1:N ← P2; 1:N ← member.*
+
+**P15 — Persona (DESIGN — not implemented).** The agent's identity inside a room.
+- id (TEXT, PK)
+- room_id (TEXT, FK → P2)
+- name (TEXT)
+- model_id (TEXT — the model the persona runs on)
+- instructions (TEXT — the persona's system-prompt suffix)
+- created_at (TIMESTAMP)
+
+*1:N ← P2 (a room can have several personas; the default persona is created with the room).*
+
+**P16 — Room Rule (DESIGN — not implemented).**
+- room_id (TEXT, FK → P2)
+- rule (TEXT)
+- created_by (TEXT)
+- created_at (TIMESTAMP)
+
+*1:N ← P2.*
+
+**P17 — Room Topic (DESIGN — not implemented).**
+- room_id (TEXT, FK → P2)
+- topic (TEXT)
+- pinned (BOOLEAN)
+- created_at (TIMESTAMP)
+
+*1:N ← P2.*
+
+**P18 — Mention (DESIGN — not implemented).**
+- id (TEXT, PK)
+- message_id (TEXT, FK → P3)
+- mentioned_id (TEXT — a user or an agent)
+- created_at (TIMESTAMP)
+
+*N:1 → P3.*
+
+**P19 — Room Event (DESIGN — not implemented).**
+- id (TEXT, PK)
+- room_id (TEXT, FK → P2)
+- type (TEXT; created / archived / member-joined / …)
+- actor (TEXT)
+- details (JSON)
+- created_at (TIMESTAMP)
+
+*1:N ← P2.*
+
+**P20 — Attachment.** The disk-backed half of a chat message's attachments (in bevin.db; bytes on disk — the P12 pattern).
+- id (INTEGER, autoincrement)
+- message_id (INTEGER, FK → P3, ON DELETE CASCADE)
+- kind (image / location)
+- ord (INTEGER — position among the message's attachments)
+- name (TEXT; file name)
+- mime (TEXT)
+- size (INTEGER, bytes)
+- sha256 (TEXT — the bytes (image) or the payload (location); integrity for the /disk audit)
+- rel_path (TEXT — relative to the user's attachments dir; images only; '' for location)
+- payload (TEXT, JSON — a location attachment's record: lat/lon/accuracy_m; there is no disk file — the store is in the data dir)
+- source (upload / device_screen / device_gps)
+- node (INTEGER — 0 = unbound; set when the node half lands)
+- created_at (TIMESTAMP)
+
+*N:1 → P3 (in ord order). A conversation delete takes its attachments (cascade). The marker line in the user row's content ("(N image(s) attached)", "(location shared)") is the model-facing form and is unchanged; these rows serve the PERSISTENT UI preview (history reload, other devices).*
+
+**P21 — Cron Job.** A scheduled job: schedule + trigger + action (§10).
+- id (TEXT, PK)
+- name (TEXT)
+- owner (user / system — the built-in jobs are system rows in the user's own store)
+- enabled (BOOLEAN)
+- schedule_kind (interval / at)
+- schedule_value (TEXT — unix seconds; for at, the one-shot instant)
+- hook_source (TEXT — a Starlark script that observes and decides, returning {fire, context, reason}; '' = fires)
+- action_kind (task / notify / log / command)
+- action_config (TEXT, JSON — task: the task spec; command: the fixed command line + output policy log / notify / task)
+- last_fired_at (INTEGER, unix seconds), last_run_at (INTEGER), last_status (TEXT), last_reason (TEXT) — the "since last run" record the hook reads
+- next_due_at (INTEGER, unix seconds — drives the tick query; skip-while-running advances it a full period)
+- created_at, updated_at (INTEGER, unix seconds)
+
+*1:N → P22 (runs); a task action spawns a P6 per fire (P22.task_id links back). A job never owns a room.*
+
+**P22 — Cron Run.** Append-only audit of a job's ticks: the fire/skip/error history and the "since last run" record.
+- id (INTEGER, autoincrement)
+- job_id (TEXT, FK → P21)
+- tick_at (INTEGER, unix seconds)
+- fired (BOOLEAN)
+- status (fired / skipped-running / error)
+- reason (TEXT)
+- task_id (TEXT — FK → P6 when the action spawned a task)
+- context (TEXT, JSON — the hook's context payload)
+- output (TEXT — captured, capped stdout+stderr for a command action; '' when none)
+- started_at (INTEGER), finished_at (INTEGER, unix seconds)
+
+*N:1 → P21. Append-only.*
+
+**P23 — Agent Message.** A message one conversation sends to another; delivered at the recipient's next user turn.
+- id (INTEGER, autoincrement)
+- from_conversation (TEXT, FK → P2)
+- to_conversation (TEXT, FK → P2)
+- text (TEXT)
+- created_at (TIMESTAMP)
+- delivered_at (TIMESTAMP, NULL = still queued)
+
+*N:1 → P2 (sender); N:1 → P2 (recipient).*
+
+**P24 — User State.** Per-user key/value state for facts about the USER (not a conversation) that must not depend on any conversation's existence (in bevin.db). Keys are a fixed set, not free text; values are opaque strings.
+- key (TEXT, PK)
+- value (TEXT)
+
+Keys in use: onboarding_complete ("1"), onboarding_conversation (the seeded conversation id; '' = complete, conversation deleted), hidden_harness_skills (JSON array of the harness skill names the user hid — an offering choice, not an erasure).
+
+*0..1 per key per user.*
+
+**P25 — Push Subscription.** A device subscribed to web push for this user (in bevin.db — the per-user store is already per-user, so no handle column). The subscription IS the delivery gate: there is no separate "notifications on" flag; a device leaves by removing its row.
+- endpoint (TEXT, PK)
+- p256dh (TEXT — the device's subscription key, base64url, exactly as the browser reports it)
+- auth (TEXT)
+- user_agent (TEXT — diagnostic: which platform the subscription is from)
+- created_at (TIMESTAMP)
+
+*1:N per user (one row per device).*
+
+## 6. Relationships and Cardinality
+
+- A room (P2) owns its messages (P3) in seq order.
+- A message (P3) owns its tool calls (P7) and its attachments (P20).
+- A memory (P4) is 1:1 to its provenance (P5); provenance points at the conversation(s) that produced it.
+- A conversation is the owner of all user data: deleting it takes its messages, tool calls, and attachments with it.
+- A workspace (P11) is a pointer to a directory; its file index (P12) is in the DB, the bytes on disk.
+- A room loads a workspace (P2.workspace_id) and carries an active skill set (P2.skill_set) — identifiers, not content: the block is rebuilt from them on every request, so the loaded context survives a bevin restart.
+- A skill (P10) can bind memories (P10*); deleting a bound skill deletes the memory (P4 pattern).
+- A task (P6) owns exactly one room (P2.owner_task_id) and points at 0..1 origin rooms. Jobs (P21) spawn tasks; the run row (P22) links the fire back to the task.
+- A job (P21) owns its runs (P22); a job never owns a room.
+- An agent message (P23) joins two rooms; it is queued until delivered_at.
+- A 1:1 is a 2-member room (multi-party rooms are P14–P19, DESIGN — not implemented).
+
+## 7. Data Invariants and Key Rules
+
+- **Rooms.** A room's state is `active / idle / archived`. `idle` = the agent went quiet (no active task); `archived` = the user closed it. The room's purpose (the rolling one-liner) is updated by the summary nudge, not by the user.
+- **Messages.** Messages are append-only; a message's `seq` is its position in the room's context. Context is rebuilt from the frozen prefix (P2.frozen_system_prompt) + rolling suffix (recent messages).
+- **Memory.** Memory (P4) is the agent's long-term store of facts about the user. The memory tools write and delete; search recalls. The curation task is the only model-side writer: it distills, consolidates, and deduplicates (§11).
+- **Skills.** A skill is a markdown file of how-to knowledge the agent curates. Three layers: user-global (P10 rows, per-user, agent-created), workspace-local (a file under .SKILLS/, chat-created), harness (embedded in the binary, read-only, per-user hideable). A room's active set (P2.skill_set) decides what gets injected; the block is rebuilt from the identifiers on every request and sent as a transient user message — never part of the system prompt. A skill is injected whole or not at all (no progressive loading).
+- **Workspaces and files.** A workspace (P11) is a pointer to a directory; the file index (P12) is in the DB, the bytes on disk. File ops (read / write / list) are tier 2.
+- **Attachments.** Bytes on disk, metadata in the DB (P20, the P12 pattern). A conversation delete cascades to its attachments. The marker line in the user row's content is the model-facing form.
+- **KV cache.** Bevin manages the llama KV cache explicitly: it saves after every turn to the detected llama backend and records the holder (P2.kv_cache_backend). Model resolution prefers a provider on the holder, so the next call loads the cache and prefills only the delta. '' = no holder (new room, non-llama model, or cleared stale tracking).
+- **Jobs and tasks.** A job (P21) is the user-facing concept; a task (P6) is its execution substrate — one task, its own room. Jobs are created and edited by the agent's cron tools (or the user through chat); the board has no create form. Tasks are spawned only by the engine (a job's task action, the interactive_exec background fold, the curation built-in) — there is no user/agent task-creation tool. Skip-while-running: a due job whose previous run is still active advances next_due_at a full period — a job never queues behind itself. An `at` job is one-shot: consumed on its first evaluation, whatever the fire/skip/error outcome.
 
 ## 8. Skills
 
-A **skill** is a durable artifact grouping related knowledge + a repeatable
-workflow — a "how to do X for this user" playbook. It is a different kind of
-thing from a memory (a single fact).
+A skill is a markdown file of how-to knowledge the agent curates. Three layers, one discovery surface:
 
-- **Format:** name, description (one line), content, referenced memory IDs. A
-  skill references memories **by ID** (not inlined) — keeping it compact and
-  letting the model recall a referenced memory only if it judges it relevant. A
-  skill is thus a higher organization layer / index over several memories.
-- **Two scopes:**
-  - **User-global** (P10, in `bevin.db`): always injected into the main system
-    prompt; kept **minimal** (truly cross-workspace playbooks).
-  - **Workspace** (files in a workspace's `.skills/`): injected when that
-    workspace is loaded; workspace-specific playbooks. Same format both places.
-- **Progressive disclosure:** (1) a cheap index (name + one-line description) is
-  available to the model; (2) the model loads the full skill by ID when a task
-  matches; (3) the skill lists its referenced memory IDs, loaded on demand via
-  search.
-- **Reflection preference:** when the agent discovers a new skill during idle
-  reflection, it **prefers** saving it to a relevant *workspace* over
-  user-global, keeping the global set minimal.
-- Possible later: built-in / server-level skills (general workflows, no
-  user-memory refs), shipped with the binary.
+- **User-global** — a row in bevin.db (P10), per-user. Created and edited by the agent only (skill_create / skill_edit); visible in the skill listing and in user_data_search (description + content); loadable into any room.
+- **Workspace-local** — a file at the workspace root (.SKILLS/<name>/SKILL.md), per-workspace. Loaded when the workspace is loaded; scoped to that workspace's context.
+- **Harness** — embedded in the binary, shipped with the build. Read-only: the agent can search and load but not create or edit. The user can hide one per user (P24.hidden_harness_skills) — an offering choice, not an erasure: search stops offering it; a skill already loaded into a room's active set stays loaded (the body is in the binary regardless).
 
----
+Injection: a room's active set (P2.skill_set, a JSON array of identifiers — "global:<name>", "ws:<workspace>:<name>", harness names) decides what the model sees. The skill block is REBUILT from the identifiers on every request (content re-read: rows from the store, workspace skills from the .SKILLS files, harness skills from the binary), so the loaded context survives a bevin restart — the identifiers are state, not a runtime handle. The block is a transient user message ahead of the new user message, never part of the system prompt. A skill is injected whole or not at all.
 
-## 9. Workspaces
+Tools: skill_search (find by description), skill_load (add to the active set), skill_unload (remove from the active set), skill_create (agent-created: global or workspace-local; never harness), skill_edit (replaces the body — read-then-rewrite; the harness tier refuses), skill_delete (bevin-written only; a memory-bound skill hard-deletes its memories too), set_workspace (load/switch the workspace; the workspace-local skill availability follows the pointer).
 
-A **workspace** is a per-user knowledge base / body of work: a **physical folder
-on disk** (`users/<handle>/workspaces/<ws>/`) holding the user's + agent's files,
-with metadata in the DB and embeddings in Qdrant. The agent natively supports
-them.
+## 9. Workspaces and Files
 
-**Structure (P11):**
-- `title`, `description` (user-facing), and `agent_notes` — a hidden,
-  agent-written field (≤1000 chars) telling the agent *when to use* this
-  workspace (a routing signal). The agent writes it at creation and refreshes it
-  during ingestion as it learns what's inside.
-- Subfolders organize the assets (they mirror the on-disk tree; P12 holds the
-  relative path).
-- **`.skills/`** — workspace-scoped skills (auto-created at workspace creation).
-- **`.dni/`** — do-not-ingest zone (auto-created at workspace creation).
-- **Global max workspace size** — admin (tier 1).
+A workspace is a pointer to a directory. The DB holds the index (P12: name, path, size, sha256, mtime, ingested); the bytes are on disk at P11.path.
 
-**Supported file types (initial set):**
-- **Text docs:** `txt`, `md`, `pdf` → extract text → chunk → embed (text path) +
-  FTS5. (PDF in v1 = extract text and treat as a text doc.)
-- **Binary assets:** `jpg`, `png` (image); `mp3`, `flac` (audio); `mp4`, `mov`,
-  `mkv` (video) → embedded directly (multimodal) for retrieval, and fed to the
-  aux perception models for comprehension.
+- **Tier 1 (user-scoped).** The path must be under the user's volume; path traversal is refused. The user's total data is capped by the per-user disk cap (DiskMonitor): above the cap the state is frozen — agent file writes are refused and the user is told to clean up; user uploads keep the cap.
+- **Tier 2 (agent-initiated).** File writes (create / edit / delete) require the user's consent.
+- **Indexing for search.** Files are indexed by name/path; the semantic workspace-file corpus is a later design (512-dim MRL storage, where point size matters at scale). OCR of scanned documents is planned.
 
-**Media segmentation** (the *same* segments serve retrieval + aux perception):
-- **Image:** whole = one vector.
-- **Audio:** segmented by duration (TBD); the same segments are used for
-  embedding and perception.
-- **Video:** chunk along keyframe boundaries into ~75 MB pieces (margin under
-  llama.cpp's 100 MB input-request limit); each chunk is fed *whole* (frames +
-  audio track, not pre-sampled); the model encoders downscale / downsample as
-  needed.
-- Decoding / splitting media uses **ffmpeg** (sidecar).
+## 10. Jobs and Tasks
 
-**Placement & ingestion:**
-- **Both the user and the agent choose where files go** — the agent edits the
-  filesystem directly; the user places files through the web UI. `.skills/` and
-  `.dni/` are created automatically when a workspace is created.
-- **Ingest** = supported-type files NOT under `.dni` (async: chunk + embed →
-  Qdrant; media ingest is an async batch job). User files are implicitly
-  important (placed in the main tree → ingested); `.dni` is the opt-out for
-  content you don't want indexed (e.g. a cloned repo).
-- **Retraction:** moving a file/dir into `.dni` cancels any active ingestion and
-  removes its DB entries (P12 metadata, P13 chunks, Qdrant vectors) — de-
-  indexing.
-- The P12 `source` field records provenance (user vs. agent); the workspace layer
-  tracks + ingests what changed.
+**The job is the user-facing concept; the task is its execution substrate.**
 
-**Workspace search (routing):** each workspace's title + description +
-agent_notes are embedded (one vector per workspace — a small brute-force set in
-Go, like memories). The agent **searches** for relevant workspaces on demand (a
-tool, like search's memory leg), which keeps the default system prompt **trim** so
-conversation startup is fast. Workspaces are NOT always injected into the prompt.
+A job (P21) = schedule (interval | at) + trigger (a Starlark hook — optional; '' fires) + action (task | notify | log | command). The Jobs board is the only user-facing surface: ACTIVE / FINISHED grouping, the hook source, the run history, and the kill-switches (pause / stop / delete). Jobs are created and edited by the agent's cron tools (or the user through chat); the board has no create form. Before a job with a hook is created, the agent can dry-run it against live state — the gate refuses a compile error and arms with a warning on a runtime failure.
 
-**Loading a workspace** into a conversation = (1) inject its `.skills/` index,
-(2) set the CWD for terminal / file ops to the workspace folder, (3) inject
-description + agent_notes as system message(s), (4) make its content searchable
-(search over P13). The always-present context is just the minimal profile + the
-user-global skill index. Within a conversation the user can query **any**
-workspace (search is conversation-wide, not limited to a loaded one).
+**The task (P6)** is the engine half of a job's task action — one unit of background work with its own conversation (P2.owner_task_id). Spawn paths, all engine-side (there is no user/agent task-creation tool):
 
-**OCR (later, not v1):** an OCR model via a llama.cpp CPU server to extract
-figures + bounding boxes for image areas (scanned / image PDFs, figures in text
-docs) → feed those into multimodal perception + embedding.
+- a job's task action (per fire; P22.task_id links the run to the task)
+- the interactive_exec background fold — a long-running command the agent started in the foreground folds into an at-job that runs it to completion
+- the curation built-in (a system job)
 
----
+State: todo → in-progress → done | blocked | canceled. `blocked` = a dependency (P6*) or the scheduler is full.
 
-## 10. Tasks
+- A task's completion summary posts to its origin conversation (the audit trail); a harness task (no origin) keeps the summary in its own conversation.
+- advance_task is offered only inside the task's own conversation.
+- Task conversations are not in the chat list (the chat list shows user-initiated rooms only) but are in global search; the transcript opens as a modal in the conversation view.
+- The scheduler serves foreground conversations first; the tier-2 task queue yields cooperatively to an interactive turn.
+- A task's model (P6.model) is an explicit target; NULL = any available main model, resolved at dispatch — the origin never implies a model.
+- **Curation.** The curation task (the built-in system job) is the only model-side writer to memory (P4): it distills, consolidates, and deduplicates. Each pass runs on a CLOSED range of memory ids (P6.memory_start / memory_end, fixed at spawn); the watermark is the max memory_end of DONE curation tasks; parallel growth mid-run waits for the next pass.
+- **at-jobs.** One-shot: consumed on first evaluation, whatever the fire/skip/error outcome.
 
-A **task** is a user-level work item, above workspaces, tracked on a kanban board
-(5 states: `todo` / `in-progress` / `done` / `blocked` / `canceled` — canceled =
-abandoned before it completed; terminal). Each task **owns exactly one
-conversation** (its execution surface — a normal agent conversation: the regular
-system prompt and the full tool surface; a task is a unit of work the agent
-works done, not a prompt override); other conversations may
-reference a task by id.
+## 11. Memory Model
 
-**Data model (P6):** id, title, description, state, created, updated,
-conversation_id (0..1 → P2, the owned conversation — created at dispatch with
-the resolved model; a `todo` task is a row, not yet a conversation),
-**origin_conversation_id** (0..1 → P2, the conversation the task was created
-from — its completion summary posts there; schema v4 step; never implies a
-model), **model** (0..1 explicit model target; schema v5),
-**memory_start / memory_end** (the curation task's closed range of memory
-ids, fixed at spawn; schema v5), **depends_on** (0..N parent task ids).
-There is **no user-editable note field** — the card shows a read-only status
-area = the last user / assistant message in the task's conversation (derived,
-not stored). No task ↔ workspace link. **Task model rule** (2026-11-21,
-user): a task runs on its explicit model target when it carries one (set at
-creation, or via the column while the task is `todo` — an override made
-during a turn applies at the next dispatch), else on ANY AVAILABLE main
-model — the least-loaded pool, ties by config order, resolved at DISPATCH
-(availability is only meaningful then); the origin conversation NEVER implies
-a model (it is the completion summary's destination only). Runtime state
-(which tasks are running, their live run contexts) is **in-memory, not in the
-DB** — a task in-progress at shutdown resets to `todo` on boot and is worked
-again (re-runs supersede-merge safely).
+- **Write / delete.** The memory tools are remember and forget, nothing else: remember = consolidation-on-write (near-duplicates are surfaced and the model decides via supersede_id), forget = supersede without a replacement. All failures are RESULTS back to the model.
+- **Recall.** The recall path is folded into the search tool (user_data_search): a hybrid of semantic + exact + provenance, with the memory id (#N) on each result — the id forget and supersede need.
+- **Semantic + exact.** The memory leg blends the embedding (the local llama-server embedder, the same one that indexes conversations) with exact matching and the provenance link.
+- **Idle curation.** The curation task is the only model-side writer: distill, consolidate, deduplicate. Closed range + watermark as in §10 — the watermark is the max memory_end of DONE curation tasks, and each pass gets a closed range fixed at spawn.
+- **The only cross-conversation surface.** Memory (P4) is the only cross-conversation knowledge surface; the P1 profile is the user's own key/value facts, separate.
+- **Plain rows.** Memory is stored as plain rows in bevin.db (P4) — no hidden fields in the schema; the content is the only truth.
 
-**Minimal runner (v1, 2026-11-20):** tasks are spawned by a harness method
-(SPAWN stays harness-only — no task API yet; the first caller is the memory
-curation task, below). Spawn creates the task row and dispatches it (the
-owned conversation is created at dispatch, with the dispatch-time resolved
-model): the task's turn runs through the SAME per-model slot pools as
-interactive turns (shared FIFO; preemption is a later increment). The working
-model reports the outcome with the `advance_task` tool (state `done` /
-`blocked` + optional note) — the task system's one model-facing surface; the
-tool is offered ONLY in the task's owned conversation (keyed on the
-conversation's owner_task_id — the reverse of the 1:1 link, stamped at link
-time), so it can never touch another task's state. When the model doesn't
-report, the harness settles it: clean turn → `done`, model/infra failure →
-`blocked` (an infra failure beats any report — it is objective). A done OR
-blocked task's final reply is its **completion summary**, posted to the
-origin conversation (the audit trail — what the agent did, learned, or is
-stuck on; the report's note posts ahead of it); with no origin it stays in
-the task conversation. A model/infra failure is also recorded as the task
-the task conversation's last message (the card's status area).
+## 12. Search
 
-**Curation task (2026-11-21):** the maintenance path of the learning-loop
-re-design — mid-turn `remember` is the CAPTURE path (opportunistic,
-in-context); curation is the OUT-OF-CONTEXT enforcement of the memory policy
-in the system prompt (the single source of the policy — the task description
-references it, it does not restate it). GROWTH-ONLY trigger (no clock): after
-a memory persists (the remember handler — the only live growth path; the
-old timer-based idle learning pass was removed 2026-11-21), the store is
-counted past the watermark and a `memory curation` task spawns at >= 10 new
-rows. The task's
-description carries a **CLOSED** range [watermark+1, max memory id], FIXED AT
-SPAWN and stored on the task row (memory_start / memory_end) — parallel
-sessions may add memories mid-run; the curator must not chase them (no
-surprise, no infinite work), arrivals outside the range wait for the next
-pass. Spawn guard: no spawn while a curation task is `todo` / `in-progress`;
-`blocked` is terminal, so the next threshold crossing spawns a fresh attempt
-(the blocked run stays as audit). The curator judges from the STATEMENT ALONE
-(no transcript access — the store must stay maintainable from its own text),
-prunes / consolidates via supersede (never delete — the store invariant), and
-adds NO new memories (capture stays the mid-turn path). **FINAL STEP: update
-the profile KVs** (the distilled "bevin's understanding of the user" — a
-handful of small key: value notes) via `set_profile` — the profile's sole
-model-side writer (offered AND accepted only in the curation task's
-conversation: the wire filter withholds the tool everywhere else and the
-executor refuses direct calls from anywhere else, the advance_task
-defense-in-depth pattern). Watermark = the MAX memory_end of DONE curation
-tasks (a blocked run's range is retried at the next crossing, not skipped;
-the watermark lives on the task rows, not the profile KVs — those are
-user-facing curated content). Settlement: clean end → `done` + a summary in
-the task conversation (no origin — the task conversation,
-"task: memory curation", IS the audit trail); infra/model failure →
-`blocked`. The range width bounds the run (a burst of 100 new memories
-splits across runs via the watermark — the turn stays bounded, the store
-converges).
+One tool, user_data_search — bevin's own surface over the user's data, mirroring the web UI's search page. One query fans out across every source:
 
-**Dependencies:** a task may depend on one or more parent tasks (`depends_on`).
-The dependency graph is **strictly directed and acyclic** — no cycles (a cycle-
-forming edge is rejected at write time). A task is eligible to run **only when
-all its parents are `done`**; a `todo` / `in-progress` / `blocked` parent keeps
-the child gated.
-- **Dependency invalidation:** if a parent leaves `done` (e.g. the user overrides
-  done → todo) while a child is executing, the child **ceases execution**: it is
-  forced back to `todo` with a **system-injected message** in its conversation
-  noting it was forced to todo because parent task `<id>` is no longer done.
-- **Setting dependencies:** the user sets them at task creation and can edit
-  them from the kanban board at any time; the model can also create tasks with
-  dependencies pre-defined.
+- **Conversation history — semantic.** The transcript is embedded (the local llama-server's /v1/embeddings endpoint, the one setup derives) into the user's Qdrant collection. The index stores the embedder's FULL native output (768-dim), and the collection dimension is learned from the first embedding, so a different-dim embedder later works without code changes. Best-effort: an index failure never breaks the turn; a missing/empty collection returns no hits. A hit's snippet (240 chars) is for recognition + context, not a copy — the model opens the conversation for the full text.
+- **Memory — the recall hybrid.** Semantic + exact + provenance; results carry the memory id (#N).
+- **Profile — lexical, always searched whole.** It is the user's global context — no conversation or workspace dimension.
+- **Workspace files — by name/path.** The semantic file corpus is a later design (512-dim MRL).
 
-**Execution model** (per-model slot pools, two priority tiers):
-- **Slot pools are PER MAIN MODEL, not server-wide.** Each enabled main model
-  owns a pool of execution slots (**min 1**); the admin sets the count per model.
-  Which pool a unit of work uses is determined by **its model**. There is **no
-  global cap** on total concurrent execution.
-- **Aux perception models are pool citizens too (2026-11-27).** Every aux model
-  carries an execution-slot count (**min 1**, same self-heal as the main models)
-  and its perception requests submit to a pool. An aux model that **exactly
-  matches** an existing main model — same provider + base URL + model id (the
-  API key is an auth detail, not identity) — reuses **that main model's pool**,
-  so its perception requests share that model's execution slots with its
-  conversations (the main model's slot count is the bound). An unmatched aux
-  model gets its **own** pool under a derived id (`aux-` + the model-id slug,
-  collision-suffixed). The pool id is a DERIVED relationship — recomputed at
-  every config validation, never persisted — so it tracks the live model set
-  (adding/removing an exact-matching main model pulls the aux in/out of the
-  shared pool, live, no restart).
-- **A conversation uses its active model's pool.** A task's model is the
-  task model rule (2026-11-21): the explicit target when the task carries
-  one, else ANY AVAILABLE main model — the **least-loaded** pool (busy +
-  queued; a model with no pool yet is load 0; tie-break by config order),
-  resolved at dispatch — the origin conversation never implies a model;
-  overridable via the task's model column while it is `todo`.
-- **Tier 1 — interactive user conversations** (higher priority): a FIFO queue
-  (per pool); each holds a slot for exactly one assistant message, then rotates
-  out (it never holds a slot while waiting for the user's next message).
-- **Tier 2 — task conversations** (lower priority): autonomous; a running task
-  holds its slot (in its model's pool) continuously until it marks done or
-  blocked.
-- **Preemption (within a pool):** a Tier-1 conversation that needs a slot in a
-  full model pool preempts (pauses) the oldest-running task **in that pool** to
-  get one immediately. (A conversation on model A cannot preempt a task on model
-  B.)
-- **Task unblock:** user messages a blocked task → its conversation enters the
-  Tier-1 queue (for its model's pool) → one assistant response → if work remains
-  it continues autonomously (Tier 2); else it releases the slot.
-- **Scheduler (deterministic, per pool):** for each pool, after Tier 1 is
-  satisfied, fill remaining slots — resume paused in-progress first, then promote
-  **eligible** todo → in-progress (a todo is eligible only when all its parents
-  are `done`); FIFO (in-progress by pause time, todos by creation time).
-- **Restart:** slot assignments + running-since are in-memory (rebuilt);
-  in-progress tasks resume from their durable conversation history.
+Scopes narrow the sources that have that dimension: `conversation` (a room id) restricts the conversation and memory results; `workspace` (a workspace id) restricts the file results. Per-source limit: default 10, max 25. All failures are results back to the model, like the memory tools.
 
-**State machine:**
-- `todo` → `in-progress`: automatic — the scheduler promotes a todo task when
-  **(a)** all its `depends_on` parents are `done` **and (b)** a free slot is
-  available in its model's pool (not a manual board action).
-- `in-progress` → `done`: the agent (when it finishes — posts the final summary)
-  or the user.
-- `in-progress` → `blocked`: the agent (when stuck, needs user help) or the user.
-- `in-progress` → `todo`: **FORCED** (not a normal transition) on dependency
-  invalidation — a parent left `done` while this task was executing — with a
-  system-injected message naming the parent that is no longer done.
-- `blocked` → `in-progress`: the user provides input in the task's conversation
-  (resolves the blocker; may trigger preemption to secure a slot).
-- `done` → `todo`: the user overrides (sends it back).
-- **Self-advance:** the agent sets `done` and `blocked` on its own; the user can
-  override any transition. (`in-progress` is set by the scheduler / unblock, not
-  directly by the agent.)
-- **Done summary:** the agent posts a final summary message in the conversation;
-  the card's status area surfaces it as the "what got done" blurb.
+The tool is named user_data_search (not bare "search") so the model never conflates it with web_search or reads it as an umbrella over web + user data.
 
----
-
-## 11. Memory model
-
-Profile and memory are distinct:
-
-- **Profile (P1)** = durable, high-signal, small; injected into every system
-  prompt.
-- **Memory (P5)** = the long tail; queried on demand.
-
-The system prompt is a message (role `system`). The request builder always
-uses the system prompt + latest summary + turns since. The profile is **baked
-into the system prompt at conversation creation** and **re-baked at each
-compaction event** from the current P1 KVs (design log 2026-11-25) — the KVs
-remain supersede-only (never edited in place) and the prompt's core text is
-never rewritten; only the trailing profile section is refreshed, riding the
-compaction's cache invalidation (the KV proxy matches content prefixes, so
-the refresh is cache-neutral).
-
-Memory access is **tool-based**:
-- Retrieval = the `user_data_search` tool's memory leg (renamed from
-  `search` 2026-11-27 — no more ambiguity with `web_search`) — the model
-  queries memory (with the hybrid blend below, optionally scoped to a
-  conversation). The former dedicated `recall(query)` tool was REMOVED the
-  same day: it was search restricted to memories, and the memory leg adopted
-  its scoring (design log: "RECALL FOLDED INTO SEARCH").
-- `remember(facet, statement, ...)` — store a fact; the harness does
-  consolidation-on-write + provenance.
-- `forget(id)` — supersede without a replacement; the id comes from search's
-  memory results (they print `#id` for exactly this hand-off).
-- Trigger guidance + few-shots live in the model profile (tier 3).
-
-`remember` can be model-, user-, or harness-initiated. Harness-initiated:
-- **Curation** (§10, 2026-11-21): the growth-triggered `memory curation`
-  task — reviews the closed range of memories accumulated since the last
-  completed curation (STATEMENTS ONLY, no transcript), prunes / consolidates
-  via supersede, adds no new captures, and as its FINAL step updates the
-  profile KVs (the profile's sole model-side writer, `set_profile`).
-  Replaces the earlier idle-reflection idea (the timer-based pass was
-  REMOVED 2026-11-21).
-
-**Memory format** (standardized so similarity is checkable deterministically in
-code, then the model judges supersede / merge / keep):
-
-```
-{ facet (agent-invented), statement (canonical free text; indexed + embedded),
-  subject (optional normalized entity), confidence, provenance, timestamps,
-  status, embedding }
-```
-
-Facets are invented by the agent (no fixed taxonomy); curation merges synonym
-facets over time.
-
-**Retrieval** (how the memory search — search's memory leg — is "fuzzy"):
-- The natural-language query is **not** translated to a SQL predicate. SQL only
-  loads candidates with a fixed query (`WHERE user=? AND status='active'`, +
-  coarse facet). The fuzzy match runs **in Go, in memory**, over the loaded rows.
-- Relevance, tiered:
-  - **Lexical** (in-SQL, deterministic, zero-dep): SQLite FTS5 over
-    statement+facet (BM25, stemming, phrases). Handles word-paraphrase, not
-    synonyms.
-  - **Semantic** (the real "fuzzy"): embed query + statements, cosine in memory.
-    Handles synonyms.
-  - **Deterministic blend** (confidence + recency + access frequency) on top.
-- Lean: FTS5 prefilter + embedding ranker, or embeddings-only; FTS5-only as the
-  zero-dependency fallback (open — tracked in the design log).
-- The same embedding pipeline serves consolidation (candidate-finding).
-- **Scope:** conversation scope restricts the memory leg's candidate set to
-  memories whose provenance touches that conversation (before scoring); the
-  CONVERSATION HISTORY itself (P3) is search's separate semantic leg
-  (Qdrant) — the two legs together cover what the old "recall also searches
-  conversation history" plan meant.
-- **Persona content gate:** memory search results are post-filtered through the
-  active persona's allowed tags (strict inclusion, ≥1 tag, untagged = private) —
-  the gate is enforced at retrieval, not on the LLM (§15).
-
----
-
-## 12. Embeddings & retrieval
-
-- **Embedder:** a local `llama-server` (llama.cpp) running
-  `google/embeddinggemma-2` (Apache 2.0, AGPL-compatible). bevin treats it as
-  just another OpenAI-compatible `/v1/embeddings` endpoint (localhost) — the
-  same client used for the main models. No cgo, no ONNX; the binary stays pure
-  Go.
-- **Model:** **full multimodal (740M) + mmproj** — text 270M + vision 170M +
-  audio 300M — so image / audio / video embed into the same space as text. GGUF
-  **Q8_0 (~865 MB** = text 310 MB + mmproj ~555 MB, near-lossless).
-  **CPU-only by default** (`-ngl 0`) until a GPU is proven necessary.
-- **Dimensions:** 768-dim native + MRL (truncate to 512 / 256 / 128). Store
-  **512-dim** (MRL) — ~no quality loss, ~3x smaller. Truncation is client-side
-  (llama.cpp returns 768-d; bevin takes the leading dims + renormalizes).
-- **Cross-modal:** a text query can match an image / audio / video chunk. One
-  embedder serves memories (text path) + all workspace media.
-- **Task prefixes** apply to **text only** (queries: `task: search result |
-  query: ...`; text chunks: `title: {t} | text: {c}`); media get **no** prefix
-  (per the model card).
-- **Two-stage multimodal pipeline:** **find** the asset with embeddings
-  (retrieval), then **understand** it with the aux perception model
-  (comprehension).
-- **Retrieval split:**
-  - Memories + profile + workspace-index → **brute-force in-memory cosine**
-    (small, per-user). No vector DB.
-  - Workspace content (P13) → **Qdrant** (the large chunked / multimodal
-    corpus).
-- **Search scoping (2026-11-27):** the user's Search page AND the agent's
-  `user_data_search` tool (renamed from `search` the same day, after the
-  recall fold — a bare `search` was too close to `web_search` and to an
-  imagined umbrella over web + data) fan one query across every source
-  (conversations — semantic; memories — the hybrid blend below; profile —
-  lexical; workspace file names/paths) with two optional independent scopes:
-  **conversation**
-  (conversation hits are Qdrant payload-filtered on `conversation_id`; memory
-  hits are restricted to memories whose provenance touches that conversation —
-  P5's N:M → P3 link is the filter's source, no new data) and **workspace**
-  (file hits restricted to that workspace). The profile is always searched
-  whole (global context — no conversation/workspace dimension). An unknown
-  scope id → 404 (API) / recoverable tool note (agent) BEFORE any source is
-  queried. Design log: "SEARCH SCOPING + AGENT SEARCH TOOL" (2026-11-27).
-- **Memory leg = recall's blend (2026-11-27):** the `recall` tool was removed
-  — search's memory leg adopted its scoring verbatim: semantic mode scores
-  EVERY active memory 0.55·cosine + 0.20·confidence + 0.15·recency (30-day
-  half-life) + 0.10·FTS-hit bonus (the query embedded raw — memories are
-  stored raw, so the conversation leg's "task: search result" query vector
-  must not be reused); no embedder → lexical mode (FTS hits only,
-  0.5·confidence + 0.5·recency). The FTS cap (20) is the candidate budget,
-  never the final list size. Conversation scope restricts the candidate set
-  to the provenance set BEFORE scoring (UserStore.
-  ListActiveMemoriesInConversation). The tool prints `#id` per memory — the
-  id source for `forget` / `remember(supersede_id)`. Web search page rides
-  the same change (its memories section is now relevance-ordered, and with an
-  embedder configured surfaces semantic — not only keyword — matches).
-  Design log: "RECALL FOLDED INTO SEARCH" (2026-11-27).
-- **Verify (llama.cpp):** confirm the embedding endpoint produces the correct
-  768-dim vector (mean-pooled + 512→768 projected) for both the text and the
-  multimodal (mmproj) paths. Vision is well-supported; the **audio** path is the
-  one to double-check (llama.cpp audio support is thinner).
-
----
-
-## 13. Models & sidecars
-
-**Model roles:**
-1. **Main text models** — the conversation / reasoning brain. The admin defines
-   a *set* (server.toml); the user switches among them (per-user default +
-   per-conversation / per-task override). Each main model maps to its own
-   `ModelProfile` (tier 3), so switching model switches profile.
-2. **Aux perception models** (vision / audio / video) — admin-set, **hidden from
-   the user**. Used during a conversation when the agent perceives a non-text
-   asset: the harness sends the asset to the matching aux model and gets back
-   TEXT (a description / transcription / summary) that the agent reasons over.
-   Mapped by asset type; a lighter invocation protocol (not a full tier-3
-   profile). The user experiences "the agent can see / hear / watch." Each aux
-   model also has an execution-slot count (min 1) for its perception requests —
-   an exact match of a main model shares that model's slot pool with its
-   conversations, otherwise the aux owns a derived pool (§10).
-3. **Embedder** (embeddinggemma-2, local, always present) — retrieval vectors.
-
-**Model catalog (main models):** the admin configures the main models and the
-server can **aggregate multiple endpoint providers**, each serving multiple
-models (a model = a provider endpoint + model name). For each main model the
-admin sets:
-- a **user-facing name** — independent of the model name used in API calls
-  (what the user sees/picks; the API name stays internal);
-- **choice metadata** shown to the user to help them pick, each a **1–10 scale**
-  (drives a progress-bar UI): reasoning capability, knowledge breadth, execution
-  speed;
-- **max context** — auto-derived from the provider's API data or manually set by
-  the admin, and also surfaced to the user during model selection;
-- **execution-slot count** — ≥1 (slots are per model; see §10);
-- **enabled / disabled** — a disabled model is not user-selectable.
-
-**Model switching / enable-disable rules:**
-- A conversation always has exactly **one** active model; it can be changed mid-
-  conversation. The **in-flight** assistant turn completes on the original
-  model / pool; the new model takes effect from the next turn.
-- A **task** keeps its model for its whole life — no automatic re-assignment to a
-  freer pool; it changes only via its owned conversation's active model (or the
-  admin disabling that model).
-- **Context guard on migration:** if the new model's max context < the old
-  model's, trigger a **context compaction** as part of the migration; if the new
-  model's max context is **< 50%** of the old model's, **disallow** the
-  assignment.
-- **Disabling a model** with active conversations / tasks reassigns each to the
-  **most-free remaining enabled model that passes the context guard** (models
-  that fail the guard are excluded). If **no** remaining enabled model passes
-  the guard — including when the last model is disabled — those conversations
-  **cancel in-flight** (not wait-for-completion).
-
-**Many-to-one display-name resolution:** the admin's *user-facing name* for a
-main model need not be unique — several configured models may share one display
-name (the same model on two endpoints for redundancy, or two endpoints of the
-same model). The user picks by **display name**; the conversation resolves that
-name to a **concrete model id** at conversation start and re-resolves whenever
-the user changes the model. Resolution is **availability-based**: among the
-*enabled* models sharing the display name, pick the one with the most idle
-execution slots (most idle capacity), tie-break by catalog order. The
-conversation stores the **resolved model id** (not the display name) and keeps
-it fixed for the rest of the conversation — a later model change re-runs the
-resolution against the newly chosen display name. (Resolution is
-`config.ResolveDisplayName`; the per-model idle-slot count comes from the §10
-scheduler. Until that scheduler exists, the fallback is each model's total slot
-capacity.)
-
-**Display-name consistency:** all models sharing a display name are configured
-with the **same** choice metadata (reasoning / knowledge / speed) + enabled
-state — the setup wizard enforces this (picking an existing display name in the
-model form inherits + locks those values, so they cannot drift). This keeps the
-user's model choice coherent: the display name is the unit the user picks, and
-its metadata is stable across every underlying model id that serves it.
-
-**Provisioning (pulled at initial setup, on the same server):**
-- **Qdrant** (vector DB) — always.
-- **llama.cpp** (`llama-server`) — runs the embedder.
-- **embeddinggemma-2 GGUF** (full multimodal + mmproj, Q8_0, ~865 MB).
-- **ffmpeg** — media decoding for workspace ingest.
-
-**Deployment shape:** bevin (single binary) + Qdrant + `llama-server` +
-`ffmpeg` (local sidecars) + external models (main text + aux, configured in
-`server.toml`). All local except the main / aux models. Sidecar host:port(s) are
-tier-1 settings. The embedder is always present (memories need it too); Qdrant is
-always present.
-
----
-
-## 14. Data lifecycle (flow)
-
-- **Conversation → memory → profile.** User / assistant turns are stored as
-  messages (P3). `remember` (model / user / harness) stores a fact as a memory
-  (P5) with provenance back to the messages. Idle reflection + profile assembly
-  distill memories into the profile (P1), appending a new system message.
-- **Workspace upload → searchable.** A file lands in a workspace (P12, `source`
-  recorded). If it is not under `.dni`, an async ingest job chunks + embeds it
-  (P13 → Qdrant) and, for text, FTS5-indexes it; the workspace's agent_notes are
-  refreshed. Moving it into `.dni` retracts it (cancel + de-index).
-- **Task → conversation → execution.** A task owns a conversation (P2). The
-  scheduler promotes `todo` → `in-progress` in the task's **model's** pool when
-  all its dependencies are `done` and a slot is free; the agent runs the
-  conversation, self-advancing to `done` / `blocked`; a parent leaving `done`
-  forces a running dependent back to `todo`; the done summary is the agent's
-  last message.
-
----
-
-## 15. Multi-party rooms & personas (concept — details in the design log)
-
-The entities above (P14–P19, the P2/P5 extensions, the §6/§7 invariants, the §11
-gate) are the data-layer half. How it runs:
-
-- **Room = the conversation.** A room is the single representation of a
-  conversation (P2); a 1:1 is a 2-member room wearing the default/full persona
-  (the core). There is no separate "conversation" entity.
-- **Speaker-prefix transcript.** Every participant line is `Name: ...`; the agent
-  maps roles by "is this me?" (its own lines = `assistant`, everyone else =
-  `user`). The system prompt is frozen (no changing roster in it) so prefix
-  caching survives.
-- **Decide-to-respond once.** A single authoritative step (deterministic routing +
-  a small decision model) decides whether the agent replies; the main model must
-  not veto. `NO_REPLY` = silence (the decision is stored, not just the
-  completion).
-- **Concurrency + context.** N per-agent prompt assemblies → N parallel
-  completions → outputs appended back. Context = truncate / summarize / retrieve a
-  window; trimming the middle resets that call's prefix cache (accepted).
-- **Mid-thread persona switch.** Transcript immutable; replace the system prompt;
-  the tool allowlist updates for future turns; cache resets for that agent; no
-  signaling.
-- **Curation loop + review queue.** The agent tags at creation (≤3, marked
-  uncertain); the user's surface is the tag vocabulary + per-persona allowed sets
-  + a glanceable low-confidence review (P19) — never per-memory editing. New
-  facets land `pending` until promoted.
+Task rooms are in the index (global search) but not in the chat list.
