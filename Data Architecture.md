@@ -31,7 +31,7 @@ Three storage components:
   - user-global skills (P10)
   - workspaces (P11), workspace files (P12)
   - profile (P1)
-  - agent messages (P23), user state (P24), push subscriptions (P25)
+  - agent messages (P23), user state (P24), push subscriptions (P25), egress events (P26)
   - cron jobs (P21), cron runs (P22)
   - attachments (P20)
 - **Vector index (Qdrant sidecar)** — a sidecar process (one per server, the same class as the llama sidecar) holding per-user collections of embedded conversation messages and workspace document chunks. It is the *searchable* representation, not the source of truth: the per-user SQLite store holds the authoritative ordered transcript and the file rows, carries no vectors, and does no similarity math. Best-effort: an embedding or upsert failure is logged and the turn proceeds (chat never breaks on an index outage); a search against a missing or empty collection returns no hits.
@@ -51,7 +51,7 @@ The split, one line each:
 data/
   users/
     <handle>/
-      bevin.db           # P1–P7, P9–P12, P20–P25 (all per-user data)
+      bevin.db           # P1–P7, P9–P12, P20–P26 (all per-user data)
       kv-cache/          # llama.cpp per-conversation KV cache files (cache_conv_<id>.bin)
       attachments/       # P20 image bytes: <conv-id>/<seq>-<ord>.<ext>
       agent.toml         # (later) the agent's own config surface
@@ -409,6 +409,17 @@ Keys in use: onboarding_complete ("1"), onboarding_conversation (the seeded conv
 - created_at (TIMESTAMP)
 
 *1:N per user (one row per device).*
+
+**P26 — Egress Event.** One row per outbound action the harness OBSERVED or DECLARED in command text (in bevin.db). Append-only: the audit trail is evidence, and an edited trail is a false trail. Two kinds: observed — the harness saw the request go out (the user's dedicated browser's CDP network events, the web_search provider call, a mail send, a vault entry resolved into a command); declared — hosts parsed from exec/pty command text (the environment's socket layer is not observable; the UI labels the distinction). Nothing secret ever reaches the table: the declared scan runs on the PRE-substitution command text, and vault rows carry entry NAMES + the target's first word only.
+- id (INTEGER, PK)
+- conv_id (TEXT — '' when the action carries no conversation, e.g. a browser tab no conversation currently works on)
+- lane (TEXT — browser | web | mail | vault | exec | pty)
+- kind (TEXT — observed | declared)
+- host (TEXT — the destination: the request host, the provider name, the recipient's domain, or the target's first word)
+- detail (TEXT — bounded: the request URL, the search query, the recipient + subject, or the pre-substitution command text)
+- created_at (TIMESTAMP)
+
+*1:N per user; 1:N per conversation.*
 
 ## 6. Relationships and Cardinality
 
